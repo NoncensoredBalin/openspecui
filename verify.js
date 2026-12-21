@@ -37,7 +37,10 @@ async function check() {
   assert.throws(() => save(dir, file, s, "lost"));
   save(dir, file, s + "\n", s.replace("[ ]", "[x]"));
   assert.equal(doc(dir, file), s.replace("[ ]", "[x]"));
-  assert.notEqual((await git(dir, "status")).code, 0);
+  // Avoid discovering the parent SpecManager checkout above lab.
+  const missing = await git(dir, "--git-dir=.git", "status");
+  assert.notEqual(missing.code, 0);
+  assert.match(missing.log, /\.git/);
   await cli("Проверить");
   watcher.close();
   assert(observed);

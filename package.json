@@ -20,7 +20,7 @@
   "private": true,
   "license": "MIT",
   "repository": "github:NoncensoredBalin/openspecui",
-  "version": "0.3.1",
+  "version": "0.3.3",
   "main": "main.js",
   "author": "SpecManager",
   "description": "Центр проектов OpenSpec",
@@ -60,7 +60,7 @@
       ]
     },
     "directories": {
-      "output": "dist/v0.3.1"
+      "output": "dist/v0.3.3"
     },
     "appId": "com.electron.specmanager"
   },

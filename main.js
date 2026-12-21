@@ -35,7 +35,10 @@ let db,
   pending = new Set(),
   count = 0;
 const smoke = process.argv.includes("--smoke");
-if (smoke) app.setPath("userData", p.join(process.cwd(), "lab/profile"));
+if (smoke) {
+  app.disableHardwareAcceleration();
+  app.setPath("userData", p.join(process.cwd(), "lab/profile"));
+}
 if (!app.requestSingleInstanceLock()) app.quit();
 let store;
 const put = (k, v) => store.put(k, v);
@@ -963,7 +966,8 @@ app.whenReady().then(async () => {
     minWidth: 940,
     minHeight: 620,
     backgroundColor: "#10141c",
-    webPreferences: { preload: p.join(__dirname, "pre.js") },
+    show: !smoke,
+    webPreferences: { preload: p.join(__dirname, "pre.js"), offscreen: smoke },
   });
   win.removeMenu();
   if (smoke)
@@ -1024,10 +1028,16 @@ app.whenReady().then(async () => {
       }),
     );
     setTimeout(async () => {
-      f.writeFileSync(
-        p.join(process.cwd(), "screen.png"),
-        (await win.webContents.capturePage()).toPNG(),
-      );
+      try {
+        f.writeFileSync(
+          p.join(process.cwd(), "screen.png"),
+          (await win.webContents.capturePage()).toPNG(),
+        );
+      } catch(error) {
+        console.error(error);
+        app.exit(1);
+        return;
+      }
       const results = await win.webContents
         .executeJavaScript(
           `(async()=>{

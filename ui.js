@@ -73,6 +73,31 @@ const row = (...a) => div("row", ...a),
   title = (s) => el("h2", s),
   pre = (s) => el("pre", s || "Нет данных"),
   label = (s, e) => el("label", s, e);
+const symbols = {
+  Обзор: "M3 3h7v7H3z M14 3h7v7h-7z M3 14h7v7H3z M14 14h7v7h-7z",
+  Задачи: "M4 5h16v14H4z M9 5v9 M15 5v6",
+  Зависимости: "M9 3h6v5H9z M3 16h6v5H3z M15 16h6v5h-6z M12 8v4 M6 16v-4h12v4",
+  История: "M3 11a9 9 0 1 1 2 7 M3 5v6h6 M12 7v5l3 2",
+  Операции: "M2 12h5l3-8 4 16 3-8h5",
+  Настройки: "M3 7h3m5 0h10M3 17h10m5 0h3 M6 5h5v4H6z M13 15h5v4h-5z",
+  файл: "M5 3h9l5 5v13H5z M14 3v6h5 M9 13h6 M9 17h4",
+  поиск: "M17 10a7 7 0 1 1-14 0 7 7 0 1 1 14 0 M15 15l6 6",
+  код: "M7 6l-6 6 6 6 M17 6l6 6-6 6 M14 4l-4 16",
+  проекты: "M2 6h8l2 3h10v11H2z",
+  готово: "M21 12a9 9 0 1 1-9-9 M9 11l3 3 9-10",
+  стоп: "M21 12a9 9 0 1 1-18 0 9 9 0 1 1 18 0 M6 6l12 12",
+};
+function glyph(name) {
+  const ns = "http://www.w3.org/2000/svg";
+  const svg = document.createElementNS(ns, "svg");
+  svg.setAttribute("viewBox", "0 0 24 24");
+  svg.setAttribute("aria-hidden", "true");
+  svg.classList.add("glyph");
+  const path = document.createElementNS(ns, "path");
+  path.setAttribute("d", symbols[name]);
+  svg.append(path);
+  return svg;
+}
 function btn(s, fn, cls = "") {
   let e = el("button", s);
   e.className = cls;
@@ -146,7 +171,7 @@ function settings(x) {
   );
   fields.color.type = "color";
   S.append(
-    ...a,
+    div("project-fields", ...a),
     row(
       main("Сохранить", () =>
         edit(
@@ -261,6 +286,7 @@ function card(x) {
       btn("Контекст", () => report([x])),
     ),
   );
+  e.className = "project-card";
   if (x.color) e.style.borderLeft = "3px solid " + x.color;
   e.oncontextmenu = () => go(x, "Настройки");
   return e;
@@ -280,7 +306,10 @@ function dashboard() {
         "Заблокировано",
       ].map((s, i) =>
         box(
-          small(s),
+          row(
+            glyph(["проекты", "Зависимости", "Задачи", "готово", "стоп"][i]),
+            small(s),
+          ),
           el(
             "big",
             [
@@ -512,6 +541,7 @@ function changes(x) {
     ),
   );
   S.append(
+    title("Снимки и рабочие наборы"),
     row(
       btn("Снимки", () => snapshots(x)),
       btn("Проверка Store", () => run(x, "Проверка Store")),
@@ -542,6 +572,7 @@ function changes(x) {
   let name = field("", "add-search"),
     schema = field("", "Схема по умолчанию");
   S.append(
+    title("Управление OpenSpec"),
     row(
       ...[
         "Инициализация",
@@ -756,6 +787,19 @@ function board(a) {
     if (status.selectedIndex && status.selectedIndex !== i + 1) return;
     let list = all.filter((t) => t.stage === i),
       lane = div("lane", el("h3", s + " · " + list.length));
+    lane.style.setProperty(
+      "--stage",
+      [
+        "#a798ea",
+        "#82b8eb",
+        "#4cc4d5",
+        "#699cfd",
+        "#ee7986",
+        "#dfa353",
+        "#43ba94",
+        "#8794aa",
+      ][i],
+    );
     lane.ondragover = (e) => e.preventDefault();
     lane.ondrop = (e) => {
       e.preventDefault();
@@ -1056,13 +1100,10 @@ function eventRow(h) {
     "details",
     el(
       "summary",
-      date(h.time) +
-        "   ·   " +
-        (find(h.id)?.name || "—") +
-        "   ·   " +
-        h.type +
-        "   " +
-        h.msg,
+      el("time", date(h.time)),
+      el("strong", find(h.id)?.name || "—"),
+      el("span", h.type),
+      div("event-message", h.msg),
     ),
   );
   if (h.type === "Git")
@@ -1161,63 +1202,285 @@ function timeline(a) {
     ...list.map(eventRow),
   );
 }
-function graph(x) {
-  let svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  svg.setAttribute("width", "100%");
-  svg.setAttribute("viewBox", "0 0 820 360");
-  function shape(tag, a, text, fn) {
-    let e = document.createElementNS(svg.namespaceURI, tag);
-    for (let k in a) e.setAttribute(k, a[k]);
-    e.textContent = text || "";
-    e.onclick = fn;
-    svg.append(e);
-  }
-  function pos(y) {
-    let n = (P.indexOf(y) * 6.283) / P.length;
-    return [410 + 300 * Math.cos(n), 180 + 140 * Math.sin(n)];
-  }
-  for (let y of P)
-    for (let l of y.links || [])
-      if (find(l.id)) {
-        let [x1, y1] = pos(y),
-          [x2, y2] = pos(find(l.id));
-        shape("line", { x1, y1, x2, y2, stroke: "#629991", "stroke-width": 2 });
-        shape("text", { x: (x1 + x2) / 2, y: (y1 + y2) / 2 }, l.type);
-      }
-  for (let y of P) {
-    let [a, b] = pos(y);
-    shape("circle", {
-      cx: a,
-      cy: b,
-      r: 8,
-      fill: y === x ? "orange" : "#69dfc3",
-    });
-    shape("text", { x: a, y: b + 24, "text-anchor": "middle" }, y.name, () =>
-      go(y, "Зависимости"),
-    );
-  }
-  let scale = 1;
-  function zoom(d) {
-    scale = Math.max(0.5, Math.min(3, scale + d));
-    svg.style.width = scale * 100 + "%";
-  }
-  let viewport = div("graph", svg);
-  S.append(
-    row(
-      btn("＋", () => zoom(0.25)),
-      btn("−", () => zoom(-0.25)),
-      btn("По ширине", () => zoom(1 - scale)),
-    ),
-    viewport,
+const types =
+  "Использует API|Предоставляет API|Общая база данных|Общая библиотека|Общая авторизация|Общая инфраструктура|Клиент и сервер|Общие спецификации|Зависимость сборки|Другая".split(
+    "|",
   );
-  if (P.length > 1)
+function relationship(source, link) {
+  const owners = link ? [source] : P;
+  const from = select(owners.map((y) => y.name)),
+    to = el("select");
+  from.selectedIndex = owners.indexOf(source);
+  const kind = select(
+    [...new Set([...types, link?.type].filter(Boolean))],
+    link?.type,
+  );
+  function targets() {
+    to.replaceChildren();
+    for (const y of P)
+      if (y !== owners[from.selectedIndex])
+        to.add(
+          new Option(
+            y.name +
+              (P.some((z) => z !== y && z.name === y.name)
+                ? " · " + y.root
+                : ""),
+            y.id,
+          ),
+        );
+    if (link) to.value = link.id;
+  }
+  from.onchange = targets;
+  targets();
+  const fields = {
+    desc: "Описание",
+    documents: "Документы",
+    interfaces: "Интерфейсы",
+    notes: "Примечания",
+  };
+  const values = {},
+    inputs = Object.entries(fields).map(([k, n]) =>
+      label(n, (values[k] = field(link?.[k], "", k === "desc"))),
+    );
+  const error = small("");
+  async function commit(remove = false) {
+    const owner = owners[from.selectedIndex],
+      current = find(owner.id);
+    if (
+      !current ||
+      JSON.stringify(owner.links) !== JSON.stringify(current.links) ||
+      !find(to.value)
+    ) {
+      error.textContent = "Данные изменились. Откройте форму заново.";
+      return;
+    }
+    let links = [...(owner.links || [])],
+      index = links.indexOf(link);
+    const item = {
+      ...link,
+      id: to.value,
+      type: kind.value,
+      ...Object.fromEntries(
+        Object.keys(fields).map((k) => [k, values[k].value.trim()]),
+      ),
+    };
+    if (remove) {
+      if (
+        !confirm(
+          "Удалить связь «" +
+            link.type +
+            "» между " +
+            owner.name +
+            " и " +
+            find(link.id).name +
+            "?",
+        )
+      )
+        return;
+      links.splice(index, 1);
+    } else {
+      if (
+        links.some(
+          (l) => l !== link && l.id === item.id && l.type === item.type,
+        )
+      ) {
+        error.textContent = "Такая связь уже существует.";
+        return;
+      }
+      if (link) links[index] = item;
+      else links.push(item);
+    }
+    const rel = remove ? link : item;
+    await edit(
+      owner,
+      { links },
+      remove ? "Связь удалена" : link ? "Связь изменена" : "Связь добавлена",
+      owner.name + " → " + find(rel.id).name + " · " + rel.type,
+    );
+    D.close();
+    await sync();
+  }
+  modal(
+    link ? "Изменить связь" : "Новая связь",
+    div(
+      "link-form",
+      div("pair", label("Откуда", from), el("b", "→"), label("Куда", to)),
+      label("Тип связи", kind),
+      ...inputs,
+      error,
+      row(
+        main(link ? "Сохранить" : "Добавить связь", () => commit()),
+        link ? btn("Удалить связь", () => commit(true), "danger") : null,
+      ),
+    ),
+  );
+}
+function graph(x) {
+  const all = P.flatMap((a) =>
+    (a.links || []).map((l) => ({ a, b: find(l.id), l })),
+  ).filter((e) => e.b);
+  const links = all.filter((e) => !x || e.a === x || e.b === x);
+  const connected = new Set(links.flatMap((e) => [e.a, e.b]));
+  const rest = P.filter((y) => y !== x && !connected.has(y));
+  const toolbar = div(
+    "mapbar",
+    div(
+      "",
+      el("h2", x ? "Зависимости" : "Карта проектов"),
+      small(
+        x
+          ? "Входящие · " +
+              links.filter((e) => e.b === x).length +
+              "     Исходящие · " +
+              links.filter((e) => e.a === x).length
+          : "Проекты · " + P.length + "     Связи · " + links.length,
+      ),
+    ),
+  );
+  const actions = row();
+  toolbar.append(actions);
+  S.append(toolbar);
+  const map = div("map");
+  let scale = 1;
+  const reset = btn("100%", () => zoom(1));
+  function zoom(n) {
+    scale = Math.max(0.7, Math.min(1.6, n));
+    map.style.zoom = scale;
+    reset.textContent = Math.round(100 * scale) + "%";
+  }
+  reset.title = "Исходный масштаб";
+  const views = ["Схема", "Список"].map((v) =>
+    btn(
+      v,
+      () => {
+        pref({ diagram: v });
+        render();
+      },
+      (F.diagram || "Схема") === v ? "on" : "",
+    ),
+  );
+  const list = F.diagram === "Список";
+  const head = div(
+    "maphead",
+    row(...views),
+    row(
+      x ? btn("Все проекты", () => go(null, "Зависимости")) : null,
+      !list && links.length
+        ? row(
+            btn("−", () => zoom(scale - 0.1)),
+            reset,
+            btn("+", () => zoom(scale + 0.1)),
+          )
+        : null,
+    ),
+  );
+  S.append(div("mapbox", head, div("mapscroll", map)));
+  function node(y) {
+    let e = btn(
+      "",
+      () => go(y, "Зависимости"),
+      "project-node" + (y === x ? " selected-node" : ""),
+    );
+    let badge = el("b", y.icon || Array.from(y.name)[0]?.toUpperCase() || "◇");
+    if (y.color && /^#[a-f0-9]{6}$/i.test(y.color) && y.color !== "#000000")
+      badge.style.borderColor = y.color;
+    e.append(
+      badge,
+      div(
+        "",
+        el("strong", y.name),
+        small(y === x ? "Текущий проект" : y.groups || "Открыть проект"),
+      ),
+    );
+    e.title = y.name + " · " + y.root;
+    return e;
+  }
+  function connector(edge) {
+    const e = btn("", () => relationship(edge.a, edge.l), "edge");
+    const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
+    const line = document.createElementNS(svg.namespaceURI, "line");
+    for (let [k, v] of Object.entries({
+      x1: 0,
+      x2: "100%",
+      y1: 9,
+      y2: 9,
+      stroke: "currentColor",
+      "stroke-width": 1.8,
+    }))
+      line.setAttribute(k, v);
+    svg.append(line);
+    e.append(svg, el("span", edge.l.type));
+    e.title = "Изменить связь · " + edge.l.type;
+    return e;
+  }
+  const visible = links.filter(({ a, b, l }) =>
+    match(a.name, b.name, ...Object.values(l)),
+  );
+  map.classList.toggle("listmap", list);
+  if (!visible.length)
+    map.append(
+      div(
+        "no-links",
+        el("strong", links.length ? "Совпадений нет" : "Связей пока нет"),
+        small(
+          links.length
+            ? "Измените поисковый запрос"
+            : P.length < 2
+              ? "Подключите ещё один проект"
+              : "Выберите два проекта и укажите, как они связаны.",
+        ),
+        P.length < 2 ? btn("Подключить проект", () => call("add")) : null,
+      ),
+    );
+  for (const edge of visible) {
+    let { a, b, l } = edge;
+    if (list)
+      map.append(
+        div(
+          "link-row",
+          div(
+            "",
+            row(
+              btn(a.name, () => go(a, "Зависимости")),
+              "→",
+              btn(b.name, () => go(b, "Зависимости")),
+            ),
+            small(
+              [l.type, l.desc, l.documents, l.interfaces, l.notes]
+                .filter(Boolean)
+                .join(" · "),
+            ),
+          ),
+          btn("Изменить", () => relationship(a, l)),
+        ),
+      );
+    else map.append(div("route", node(a), connector(edge), node(b)));
+  }
+  if (rest.length)
     S.append(
+      div(
+        "isolated",
+        small((x ? "Без прямой связи" : "Без связей") + " · " + rest.length),
+        row(...rest.map((y) => btn(y.name, () => go(y, "Зависимости")))),
+      ),
+    );
+  if (links.length)
+    actions.append(
+      btn("Анализ последствий", () =>
+        report([...connected], "Проверить связанные проекты"),
+      ),
+    );
+  if (P.length > 1)
+    actions.append(main("＋ Новая связь", () => relationship(x || P[0])));
+
+  if (P.length > 1)
+    actions.prepend(
       btn("Общая задача", () => {
         let goal = field("", "Цель и критерии приёмки", true),
           checks = P.map((y) => {
             let e = field();
             e.type = "checkbox";
-            e.checked = !!x && (x === y || linked(x).includes(y.name));
+            e.checked = x === y || connected.has(y);
             return e;
           });
         modal(
@@ -1285,63 +1548,6 @@ function graph(x) {
       ),
     );
   }
-  if (!x || P.length < 2) return;
-  let targets = P.filter((y) => y !== x),
-    sel = select(targets.map((y) => y.name)),
-    kind = select(
-      "Использует API|Предоставляет API|Общая база данных|Общая библиотека|Общая авторизация|Общая инфраструктура|Клиент и сервер|Общие спецификации|Зависимость сборки|Другая".split(
-        "|",
-      ),
-    ),
-    docsField = field("", "Связанные документы"),
-    interfaces = field("", "Интерфейсы взаимодействия"),
-    remarks = field("", "Примечания"),
-    desc = field("", "Описание связи", true);
-  S.append(
-    row(
-      x.name + " → ",
-      sel,
-      kind,
-      main("Связать", () =>
-        edit(x, {
-          links: [
-            ...(x.links || []),
-            {
-              id: targets[sel.selectedIndex].id,
-              type: kind.value,
-              desc: desc.value,
-              documents: docsField.value,
-              interfaces: interfaces.value,
-              notes: remarks.value,
-            },
-          ],
-        }),
-      ),
-      btn("Анализ последствий", () =>
-        report(
-          [x, ...P.filter((y) => linked(x).includes(y.name))],
-          "Проверить связанные проекты",
-        ),
-      ),
-    ),
-    desc,
-    row(docsField, interfaces, remarks),
-  );
-  for (let l of x.links || [])
-    S.append(
-      row(
-        [
-          l.type + " → " + find(l.id)?.name,
-          l.desc,
-          l.documents,
-          l.interfaces,
-          l.notes,
-        ]
-          .filter(Boolean)
-          .join(" · "),
-        btn("Убрать", () => edit(x, { links: x.links.filter((y) => y !== l) })),
-      ),
-    );
 }
 const prompts =
   "Исследовать проект|Подготовить спецификацию|Создать техническое задание|Реализовать задачу|Продолжить работу|Исправить ошибку|Провести ревью|Проверить архитектуру|Проверить связанные проекты|Написать тесты|Провести рефакторинг|Обновить документацию|Проверить соответствие спецификации|Подготовить отчёт|Завершить изменение|Передать контекст в новый чат".split(
@@ -1576,6 +1782,7 @@ async function templates(x, q) {
 }
 function options() {
   S.append(
+    title("Шаблоны и защита данных"),
     row(
       btn("Каталог шаблонов", () => templates()),
       btn(
@@ -1603,6 +1810,7 @@ function options() {
   let template = field(F.template, "", true),
     r = field(F.rules || rules, "", true);
   S.append(
+    title("Оформление и поведение"),
     row(
       select(["Тёмная", "Светлая", "Системная"], F.theme, (v) => {
         pref({ theme: v });
@@ -1623,6 +1831,7 @@ function options() {
         }),
       ),
     ),
+    title("Инструкции для разработки"),
     label("Общий шаблон Codex", template),
     label("Правила AGENTS.md", r),
     main("Сохранить", () =>
@@ -1787,7 +1996,7 @@ function render() {
   document.body.style.height = (100 / parseFloat(F.zoom || 100)) * 100 + "vh";
   A.hidden = !!F.hide;
   A.replaceChildren(
-    div("logo", el("b", "◈  "), "SpecManager"),
+    div("logo", div("brand", glyph("код")), "SpecManager"),
     ...[
       "Обзор",
       "Задачи",
@@ -1795,19 +2004,35 @@ function render() {
       "История",
       "Операции",
       "Настройки",
-    ].map((s) =>
-      btn(
+    ].map((s) => {
+      const link = btn(
         s === "Обзор" ? "Главная панель" : s,
         () => go(null, s),
-        !X && page === s ? "on" : "",
-      ),
-    ),
-    small("Проекты   /   " + P.length),
-    ...P.filter((x) => !x.archive).map((x) =>
-      btn((x.icon || "◇") + "  " + x.name, () => go(x), X === x ? "on" : ""),
-    ),
+        !X && page === s ? "nav on" : "nav",
+      );
+      link.prepend(glyph(s));
+      return link;
+    }),
+    small("Проекты   /   " + P.filter((x) => !x.archive).length),
+    ...P.filter((x) => !x.archive).map((x) => {
+      const link = btn(x.name, () => go(x), X === x ? "nav on" : "nav");
+      const mark = div(
+        "mark",
+        x.icon || Array.from(x.name)[0]?.toUpperCase() || "◇",
+      );
+      if (x.color) mark.style.color = x.color;
+      link.replaceChildren(mark, el("span", x.name));
+      return link;
+    }),
     btn("＋ Подключить", () => call("add")),
   );
+  if (!Q.closest(".search-box")) {
+    const search = div("search-box", glyph("поиск"));
+    Q.replaceWith(search);
+    Q.placeholder = "Поиск проектов, задач и файлов";
+    Q.setAttribute("aria-label", Q.placeholder);
+    search.append(Q, el("kbd", "Ctrl K"));
+  }
   $("#actions").replaceChildren(
     btn("☰", () => {
       pref({ hide: !F.hide });
@@ -1832,19 +2057,42 @@ function render() {
   );
   let x = X,
     a = x ? [x] : P;
+  S.dataset.page = page;
+  S.classList.toggle("project", !!x);
   S.replaceChildren(
     el("h1", x ? x.name : page === "Обзор" ? "Главная панель" : page),
   );
-  if (x)
+  if (x) {
+    const jump = select(tabs, page, (value) => go(x, value));
+    jump.className = "jump";
+    jump.setAttribute("aria-label", "Раздел проекта");
+    S.querySelector("h1").append(jump);
     S.append(
-      row(tabs.map((s) => btn(s, () => go(x, s), s === page ? "on" : ""))),
+      div(
+        "project-tabs",
+        tabs.map((s) => btn(s, () => go(x, s), s === page ? "on" : "")),
+      ),
       small(x.info?.error || x.root),
     );
+  }
+  if (x) {
+    const t = S.querySelector(".project-tabs .on");
+    if (t)
+      t.parentElement.scrollLeft =
+        t.offsetLeft -
+        t.parentElement.offsetLeft -
+        t.parentElement.clientWidth / 2 +
+        t.offsetWidth / 2;
+  }
   if (page === "Обзор") {
     if (x)
       S.append(
         card(x),
-        pre(x.description),
+        title("Описание проекта"),
+        div(
+          "description",
+          x.description || "Добавьте описание в настройках проекта.",
+        ),
         btn("Проводник", () => call("folder", x.id)),
       );
     else dashboard();
@@ -1855,6 +2103,7 @@ function render() {
   else if (page === "Операции") {
     S.append(
       title("Технический журнал"),
+      !J.length && !H.some((h) => h.log) ? small("Операций пока нет") : "",
       ...J.map((j) =>
         box(
           row(
@@ -1876,12 +2125,16 @@ function render() {
   else if (page === "Git") {
     let i = x.info || {};
     S.append(
+      title("Репозиторий"),
       pre(i.warning || i.base),
+      title("Рабочая копия"),
       pre(i.status),
+      title("Локальные ветки"),
       pre(i.branches),
       btn("Различия", async () =>
         modal("Git diff", pre(await call("diff", x.id))),
       ),
+      title("История коммитов"),
       ...events([x])
         .filter((h) => h.type === "Git")
         .map(eventRow),
@@ -1890,16 +2143,21 @@ function render() {
     let q = field("", "Задача, критерии приёмки и ограничения", true);
     S.append(
       btn("Шаблоны заданий", () => templates(x, q)),
-      q,
+      label("Контекст задания", q),
+      title("Выберите действие"),
       div(
-        "grid",
-        prompts.map((s) => btn(s, () => report([x], s, q.value))),
+        "grid prompts",
+        prompts.map((s) => {
+          const action = btn(s, () => report([x], s, q.value));
+          action.prepend(glyph("код"));
+          return action;
+        }),
       ),
     );
   } else if (page === "Заметки") {
     let e = field(x.notes, "", true);
     S.append(
-      e,
+      label("Текст записи", e),
       row(
         ...["Заметка", "Решение", "Отчёт Codex"].map((s) =>
           btn("Сохранить · " + s, () =>
@@ -1927,8 +2185,14 @@ function render() {
               Документация: true,
             }[page],
         )
-        .map((d) => row(btn(d, () => editor(x, d)))),
+        .map((d) => {
+          const file = btn(d, () => editor(x, d), "doc-link");
+          file.prepend(glyph("файл"));
+          return file;
+        }),
     );
+    if (!S.querySelector(".doc-link"))
+      S.append(small("По текущему запросу документов нет."));
   }
 }
 async function sync() {
