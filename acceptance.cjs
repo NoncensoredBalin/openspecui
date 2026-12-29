@@ -25,6 +25,7 @@ const folders = fs
   .map((d) => fs.realpathSync.native(p.resolve("lab/repos", d)));
 const unc = (s) => s.replace(/^([A-Za-z]):/, "\\\\localhost\\$1$");
 const paths = [[...folders, unc(folders[0])], [unc(project)]];
+dialog.showMessageBoxSync = (_,opts) => opts.message.startsWith("Доверяете") ? 1 : 0;
 dialog.showOpenDialog = async () => ({ filePaths: paths.shift() });
 const wait = (n) => new Promise((r) => setTimeout(r, n));
 function save() {
@@ -81,7 +82,10 @@ app.once("browser-window-created", (_, win) => {
         app.exit(0);
         return;
       }
-      await js("document.querySelector('dialog').close()");
+      await js(
+        "document.querySelector('.mode').click();document.querySelector('dialog .primary').click()",
+      );
+      await wait(250);
       await click("Подключить");
       await poll(async () => {
         let a = (await state()).projects;
@@ -230,6 +234,13 @@ app.once("browser-window-created", (_, win) => {
         await api("refresh", x.id);
         await poll(async () => (await current()).info?.error);
         log.unavailable = true;
+        fs.mkdirSync(project);
+        try {
+          await assert.rejects(api("diff",x.id),/Папка заменена/);
+          log.replacementBlocked=true;
+        } finally {
+          fs.renameSync(project,project+" replacement");
+        }
       } finally {
         fs.renameSync(moved, project);
       }

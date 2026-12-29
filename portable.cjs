@@ -16,6 +16,9 @@ for (let item of [
   "resources/app/recovery.js",
   "resources/app/codex.js",
   "resources/app/local.js",
+  "resources/app/flow.js",
+  "resources/app/checkpoint.js",
+  "resources/app/release.js",
   "resources/app/node_modules/node/bin/node.exe",
   "resources/app/node_modules/@fission-ai/openspec/bin/openspec.js",
 ])

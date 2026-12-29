@@ -41,13 +41,16 @@ if (smoke) {
 }
 if (!app.requestSingleInstanceLock()) app.quit();
 let store;
+let flow;
 const put = (k, v) => store.put(k, v);
 const get = (k, d) => {
   let r = db.prepare("select v from kv where k=?").get(k);
   return r ? store.decode(r.v) : d;
 };
 function send() {
-  win?.webContents.send("refresh");
+  if (!win || win.isDestroyed()) return;
+  const view = win.webContents;
+  if (!view.isDestroyed()) view.send("refresh");
 }
 function event(id, type, msg, log = "", buffered = false) {
   let record = { id, type, msg: mask(msg), time: Date.now(), log: mask(log) };
@@ -78,7 +81,9 @@ function snapshot(root) {
     w.once("error", fail);
   });
 }
+const implementOp = "Codex · Реализация";
 const writes = [
+  implementOp,
   "Инициализация",
   "Обновить",
   "Создать",
@@ -259,10 +264,17 @@ function pump() {
               );
           if (previousEvent !== history[0]) put("history", history);
         }
+        flow.reconcile(x, prev, info);
         x.info = info;
         put("cache" + x.id, info);
       })
-      .catch((e) => (x.info = { error: e.message }))
+      .catch(
+        (e) =>
+          (x.info = {
+            error: e.message,
+            lastRead: get("cache" + x.id, null)?.stamp,
+          }),
+      )
       .finally(() => {
         busy.delete(x);
         count--;
@@ -271,9 +283,30 @@ function pump() {
       });
   }
 }
+
+function trust(paths) {
+  if (!paths.length) return false;
+  return (
+    dialog.showMessageBoxSync(win, {
+      type: "warning",
+      message: "Доверяете источнику этих проектов?",
+      detail:
+        "Git может запускать программы из настроек репозитория. Подключайте только знакомые проекты. Для Codex потребуется отдельное согласие.\n\n" +
+        paths.join("\n"),
+      buttons: ["Отмена", "Доверяю и подключаю"],
+      defaultId: 0,
+      cancelId: 0,
+    }) === 1
+  );
+}
+function verifyFolder(x, st = f.statSync(x.root, { bigint: true })) {
+  if (x.identity && x.identity !== String(st.dev) + "/" + st.ino)
+    throw Error("Папка заменена. Подключите её заново.");
+}
 async function inspect(x) {
   let root = x.root;
   let stat = await f.promises.stat(root, { bigint: true });
+  verifyFolder(x, stat);
   if (stat.dev && stat.ino && !x.identity) {
     x.identity = String(stat.dev) + "/" + stat.ino;
     persist();
@@ -287,7 +320,11 @@ async function inspect(x) {
   } catch (e) {
     scanned.warnings.push("Наблюдение недоступно: " + e.message);
   }
-  let g = async (...a) => (await git(root, ...a)).log;
+  let g = async (...a) => {
+    verifyFolder(x);
+    return (await git(root, ...a)).log;
+  };
+  verifyFolder(x);
   let base = await git(root, "rev-parse", "--show-toplevel"),
     info = { ...scanned, stamp: Date.now() };
   if (base.code !== 0) return { ...info, warning: base.log };
@@ -303,6 +340,7 @@ async function inspect(x) {
 }
 async function add(path, id) {
   let root = await f.promises.realpath(path);
+  if (root !== path) throw Error("Путь изменился после выбора");
   let stat = await f.promises.stat(root, { bigint: true });
   if (!stat.isDirectory()) throw Error("Выберите каталог");
   let identity =
@@ -332,32 +370,75 @@ async function add(path, id) {
   event(x.id, "Реестр", root);
   persist();
   refresh(x);
+  return x.id;
+}
+const checkpoint = (x, j, op, name) =>
+  require("./checkpoint").execute(
+    p.join(app.getPath("userData"), "runs"),
+    x,
+    j,
+    op,
+    name,
+  );
+function keepRun(j) {
+  const { x, input, child, args, ...data } = j;
+  put("run/" + j.uid, {
+    ...data,
+    projectId: x.id,
+    log: (data.log || "").slice(-50000),
+  });
+  put("runs", [j.uid, ...get("runs", []).filter((id) => id !== j.uid)]);
 }
 async function queue() {
-  if (jobs.some((j) => j.state === "Выполняется")) return;
+  if (jobs.some((j) => j.start && !j.end)) return;
   let j = jobs.find((a) => a.state === "В очереди");
   if (!j) return;
   let { x, op, args, input } = j;
+  let rCode = null;
   j.state = "Выполняется";
   j.start = Date.now();
   send();
   try {
+    if (op === implementOp) {
+      j.backup = await checkpoint(x, j, "start");
+      keepRun(j);
+    }
+    verifyFolder(x);
+    if (j.setupToken) require("./flow").verifySetup(x.root, j.setupToken);
     let before = writes.includes(op) ? await snapshot(x.root) : null;
     if (before) {
-      require("./core").checkTarget(x.root, op);
+      if (j.setupToken) require("./flow").verifySetup(x.root, j.setupToken);
+      if (
+        j.accepted &&
+        require("./flow").snapshot(x.root, j.changeId).revision !== j.accepted
+      )
+        throw Error("План изменён после приёмки");
+      if (op !== implementOp) require("./core").checkTarget(x.root, op);
       if (get("pending/" + x.id, null))
         throw Error("Сначала откройте снимки прерванной операции");
-      put("pending/" + x.id, before);
+      if (op !== implementOp) put("pending/" + x.id, before);
     }
+    if (op === implementOp) {
+      if (j.confirmedRoot !== safe(x.root))
+        throw Error("Папка проекта изменилась");
+      const stat = f.statSync(x.root, { bigint: true });
+      if (x.identity && x.identity !== String(stat.dev) + "/" + stat.ino)
+        throw Error("Каталог заменён");
+      if (j.plan) await flow.handle(x, { ...j.plan, op: "copy", text: input });
+    }
+    if (op === implementOp) put("pending/" + x.id, before);
     let r = j.cancel
       ? { code: -1, log: "Отменено" }
       : input
-        ? await require("./codex").analyze(x.root, j)
+        ? op === implementOp
+          ? await require("./codex").implement(x.root, j)
+          : await require("./codex").analyze(x.root, j)
         : await run(safe(x.root), node, args, j);
     if (before) {
       recordSnapshot(x, op, before, await snapshot(x.root));
       put("pending/" + x.id, null);
     }
+    rCode = r.code;
     j.state = j.cancel ? "Отменено" : r.code === 0 ? "Завершено" : "Ошибка";
     j.log = r.log;
     if (/could not parse/i.test(j.log))
@@ -366,7 +447,65 @@ async function queue() {
     j.log = e.message;
     j.state = "Ошибка";
   }
+  if (input) {
+    j.report = require("./codex").summary(mask(j.log || ""));
+    j.exitCode = rCode;
+    j.finishedProcess = Date.now();
+    const previousState = j.state;
+    j.state = "Выполняется";
+    if (j.report.error && !j.cancel) j.state = "Ошибка";
+    if (j.backup)
+      try {
+        j.files = await checkpoint(x, j, "end");
+        if (!j.cancel && rCode === 0) {
+          j.audits = [];
+          const check = async (label, check) => {
+            try {
+              const res = await check();
+              j.audits.push({
+                label,
+                ok: res.code === 0,
+                log: mask(res.log || "").slice(-5000),
+              });
+            } catch (err) {
+              j.audits.push({ label, ok: false, log: mask(err.message) });
+            }
+          };
+          const head = await git(safe(x.root), "rev-parse", "--verify", "HEAD");
+          if (!head.code)
+            await check(
+              "Git · пробелы и маркеры конфликтов в изменённых отслеживаемых файлах",
+              () =>
+                git(
+                  safe(x.root),
+                  "diff",
+                  "--no-ext-diff",
+                  "--no-textconv",
+                  "--check",
+                  "HEAD",
+                  "--",
+                  ".",
+                ),
+            );
+          if (f.existsSync(safe(x.root, "openspec")))
+            await check("OpenSpec · строгая проверка", () =>
+              run(safe(x.root), node, [...spec("Проверить"), "--strict"]),
+            );
+        }
+      } catch (e) {
+        j.state = "Требуется действие пользователя";
+        j.log += "\nНе удалось сравнить снимки: " + e.message;
+      }
+    if (j.state === "Выполняется") j.state = previousState;
+    if (
+      j.state === "Завершено" &&
+      (op === implementOp || j.report.answer?.trim().endsWith("?"))
+    )
+      j.state = "Требуется действие пользователя";
+    if (j.cancel) j.state = "Отменено";
+  }
   j.end = Date.now();
+  if (input) keepRun(j);
   event(x.id, j.state, op, j.log);
   if (op === "Проверить") x.check = j.state;
   persist();
@@ -378,6 +517,19 @@ const choose = async (props) =>
 ipcMain.handle("api", async (_, op, id, a, b, c) => {
   let x = projects.find((z) => z.id === id),
     root = x?.root;
+  if (
+    x &&
+    [
+      "moreGit",
+      "commit",
+      "task",
+      "diff",
+      "preview",
+      "job",
+      "openExternal",
+    ].includes(op)
+  )
+    verifyFolder(x);
   if (op === "earlier") {
     let offset = Number.isSafeInteger(a) && a >= 0 ? a : 0;
     return db
@@ -401,7 +553,7 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
   }
   if (op === "protect") {
     if (jobs.some((j) => !j.end)) throw Error("Сначала завершите операции");
-    store.toggle(!!a);
+    await store.toggle(!!a);
     send();
     return;
   }
@@ -426,11 +578,15 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
   }
   if (op === "state")
     return {
-      projects,
+      projects: projects.map((x) => ({ ...x, flow: flow.view(x) })),
       protected: store.active(),
+      updates: get("release/optIn", false),
       history,
       prefs,
-      jobs: jobs.map(({ x, child, args, input, ...j }) => ({
+      jobs: jobs.map(({ x, child, args, input, sealed, ...j }) => ({
+        report:
+          j.report ||
+          (input ? require("./codex").summary(mask(j.log || "")) : null),
         ...j,
         id: x.id,
         log: mask(j.log || ""),
@@ -448,6 +604,88 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
       "--disable-interactivity",
     ]);
   }
+  if (op === "releases")
+    return shell.openExternal(
+      "https://github.com/NoncensoredBalin/openspecui/releases",
+    );
+  if (op === "updatePreference") {
+    put(
+      "release/optIn",
+      dialog.showMessageBoxSync(win, {
+        message:
+          "Проверять новые версии на GitHub при запуске? Данные проектов не передаются.",
+        buttons: ["Выключить", "Включить"],
+        defaultId: 0,
+        cancelId: 0,
+      }) === 1,
+    );
+    send();
+    return;
+  }
+  if (op === "releaseInfo") {
+    if (
+      dialog.showMessageBoxSync(win, {
+        message:
+          "Проверить последнюю версию через GitHub? Данные проектов не передаются.",
+        buttons: ["Отмена", "Проверить"],
+        defaultId: 0,
+        cancelId: 0,
+      }) !== 1
+    )
+      return;
+    return require("./release").latest();
+  }
+  if (op === "getUpdate") {
+    const info = await require("./release").latest();
+    if (!info.asset || a !== info.version)
+      throw Error("Проверьте доступность версии заново");
+    if (
+      dialog.showMessageBoxSync(win, {
+        message:
+          "Загрузить установщик " + info.version + " с GitHub в Загрузки?",
+        detail:
+          "Сверим SHA-256 по данным релиза. Установщик не будет запущен автоматически.",
+        buttons: ["Отмена", "Загрузить"],
+        defaultId: 0,
+        cancelId: 0,
+      }) !== 1
+    )
+      return;
+    const file = await require("./release").download(
+      info.asset,
+      app.getPath("downloads"),
+    );
+    shell.showItemInFolder(file);
+    return file;
+  }
+  if (op === "apiCompare") {
+    if (!Array.isArray(a) || a.length < 2 || a.length > 20)
+      throw Error("Выберите от двух до двадцати участников");
+    const docs = [];
+    for (const id of new Set(a)) {
+      const y = projects.find((z) => z.id === id);
+      if (!y) throw Error("Проект недоступен");
+      const res = await dialog.showOpenDialog(win, {
+        title: "Описание OpenAPI · " + y.name,
+        defaultPath: y.root,
+        properties: ["openFile"],
+        filters: [{ name: "OpenAPI", extensions: ["json", "yaml", "yml"] }],
+      });
+      if (res.canceled) return;
+      const rel = p.relative(y.root, res.filePaths[0]).split(p.sep).join("/");
+      if (!/\.(?:json|ya?ml)$/i.test(rel))
+        throw Error("Выберите описание OpenAPI");
+      const file = safe(y.root, rel);
+      if (f.statSync(file).size > 3000000) throw Error("Описание больше 3 МБ");
+      docs.push({
+        name: y.name + " · " + docs.length,
+        doc: require("yaml").parse(f.readFileSync(file, "utf8"), {
+          maxAliasCount: 0,
+        }),
+      });
+    }
+    return require("./release").compare(docs);
+  }
   if (op === "tools")
     return Promise.all(
       ["git.exe", node, "codex.exe", node].map((e, i) =>
@@ -461,15 +699,19 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
     return;
   }
   if (op === "add" || op === "find") {
-    for (let path of a ||
+    const paths = [];
+    for (const path of a ||
       (await choose(["openDirectory", "multiSelections"]))) {
-      if (op === "add") await add(path, id);
-      else {
-        for (let dir of await scan(await f.promises.realpath(path), true))
-          await add(dir);
-      }
+      const root = await f.promises.realpath(path);
+      if (op === "add") paths.push(root);
+      else
+        for (const dir of await scan(root, true))
+          paths.push(await f.promises.realpath(dir));
     }
-    return;
+    if (!trust(paths)) return [];
+    const added = [];
+    for (const dir of new Set(paths)) added.push(await add(dir, id));
+    return added.filter(Boolean);
   }
   if (op === "export") {
     let file = (await dialog.showSaveDialog(win, { defaultPath: a })).filePath;
@@ -490,8 +732,10 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
         Array.isArray(candidate) ||
         (candidate.zoom &&
           !["85%", "100%", "115%", "130%"].includes(candidate.zoom)) ||
-        Object.values(candidate).some(
-          (v) => !["boolean", "string", "number"].includes(typeof v),
+        Object.entries(candidate).some(([k, v]) =>
+          ["resolved", "folded"].includes(k)
+            ? !Array.isArray(v) || v.some((s) => typeof s !== "string")
+            : !["boolean", "string", "number"].includes(typeof v),
         )
       )
         throw Error("Неверные настройки");
@@ -501,6 +745,7 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
       let other = new DatabaseSync(path, { readOnly: true });
       let rows = other.prepare("select k,v from kv").all();
       other.close();
+      await store.preload(rows);
       let backup = Object.fromEntries(
         rows.map((row) => [row.k, store.decode(row.v)]),
       );
@@ -512,6 +757,8 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
         jobs.some((j) => !j.end)
       )
         throw Error("Неверная копия или активные операции");
+      if (backup.projects.length && !trust(backup.projects.map((v) => v.root)))
+        return;
       db.prepare("vacuum into ?").run(
         p.join(app.getPath("userData"), Date.now() + ".sqlite"),
       );
@@ -531,6 +778,7 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
   }
   if (op === "cancel") {
     let j = jobs.find((z) => z.uid === a);
+    if (!j || j.end || j.op === "Восстановление исходника") return;
     if (j.state === "Выполняется") {
       j.cancel = true;
       j.child?.kill();
@@ -618,6 +866,7 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
         );
     replaceMany([...files.values()].map((r) => ({ ...r, root: r.y.root })));
     for (let r of files.values()) {
+      flow.touch(r.y, r.file);
       for (let t of r.list) {
         r.y.meta[t.key] = { ...r.y.meta[t.key], stage: b };
         event(r.y.id, "Задача", t.name + " → " + b);
@@ -655,6 +904,7 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
         pendingKeys.push(...(x.meta[k]?.requires || []));
       }
     }
+    flow.touch(x, t.file);
     x.meta[a] = { ...x.meta[a], ...b };
     event(id, "Задача", t.name, JSON.stringify(b, null, 2));
     persist();
@@ -675,6 +925,20 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
         "--",
       )
     ).log;
+  }
+  if (op === "flow") {
+    if (!x) throw Error("Проект недоступен");
+    if (
+      jobs.some(
+        (j) =>
+          (j.x === x || ["criteria", "approveGroup"].includes(a.op)) &&
+          !j.end &&
+          writes.includes(j.op),
+      ) &&
+      !["draft", "pin", "touch"].includes(a.op)
+    )
+      throw Error("Дождитесь завершения записи");
+    return flow.handle(x, a);
   }
   if (op === "edit") {
     for (let k of [
@@ -697,11 +961,7 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
     persist();
     return;
   }
-  if (
-    jobs.some(
-      (j) => j.x === x && ["В очереди", "Выполняется"].includes(j.state),
-    )
-  )
+  if (jobs.some((j) => j.x === x && !j.end))
     throw Error("Дождитесь окончания операции");
   if (op === "snapshots") {
     let last = get("pending/" + id, null);
@@ -791,6 +1051,7 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
     if (old !== null)
       put(key, [{ time: Date.now(), old }, ...get(key, [])].slice(0, 20));
     save(root, file, old, data);
+    flow.touch(x, file);
     event(
       id,
       "Запись",
@@ -859,6 +1120,7 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
         data,
         data.slice(0, t.at) + (c === 6 ? "x" : " ") + data.slice(t.at + 1),
       );
+    flow.touch(x, a);
     x.meta[t.key] = { ...x.meta[t.key], stage: c };
     event(id, "Задача", t.name + " → " + c);
     persist();
@@ -888,9 +1150,189 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
       ),
     ].join("\n");
   }
+  if (
+    [
+      "previewSource",
+      "restoreSource",
+      "restoreAll",
+      "decisionRun",
+      "compareSource",
+    ].includes(op)
+  ) {
+    const j = jobs.find((j) => j.x === x && j.uid === a && j.end && j.report);
+    if (!j || !x || j.confirmedRoot !== root) throw Error("Запуск недоступен");
+    if (op === "decisionRun") {
+      if (!["Принято", "На доработку", "Ожидает ответа"].includes(b))
+        throw Error("Неизвестное решение");
+      if (
+        b === "Принято" &&
+        (!j.files ||
+          j.cancel ||
+          j.restored ||
+          j.audits?.some((t) => !t.ok) ||
+          j.exitCode !== 0 ||
+          j.report?.error ||
+          j.state === "Ошибка")
+      )
+        throw Error("Нет проверяемого результата");
+      j.decision = b;
+      j.state = b === "Принято" ? "Принято" : "Требуется действие пользователя";
+      keepRun(j);
+      event(x.id, "Решение", b + " · " + j.op);
+      send();
+      return;
+    }
+    if (op === "compareSource" && j.backup && !j.files) {
+      j.files = await checkpoint(x, j, "end");
+      keepRun(j);
+      send();
+      return;
+    }
+    const all = op === "restoreAll";
+    if (all) {
+      if (!j.files?.length) throw Error("Нет файлов для восстановления");
+      b = j.files.map((v) => v.file);
+    }
+    if (!all && !j.files?.some((v) => v.file === b))
+      throw Error("Файл не найден");
+    if (op === "previewSource") return checkpoint(x, j, "preview", b);
+    if (
+      dialog.showMessageBoxSync(win, {
+        type: "warning",
+        message:
+          "Вернуть состояние до запуска?\n" +
+          root +
+          "\n" +
+          (all ? "Файлов: " + b.length : b),
+        detail: all
+          ? "Будут возвращены все изменения из списка, включая возможные внешние правки. Новые файлы будут удалены. При конфликте операция остановится. Запись выполняется по одному файлу."
+          : "Новый файл будет удалён, прежний восстановлен. Действие касается только выбранного файла.",
+        buttons: ["Отмена", "Восстановить"],
+        defaultId: 0,
+        cancelId: 0,
+      }) !== 1
+    )
+      return false;
+    const lock = {
+      uid: crypto.randomUUID(),
+      x,
+      op: "Восстановление исходника",
+      state: "Выполняется",
+      start: Date.now(),
+    };
+    jobs.push(lock);
+    try {
+      await checkpoint(x, j, all ? "restoreAll" : "restore", b);
+      lock.state = "Завершено";
+      j.restored = true;
+      j.state = "Требуется действие пользователя";
+      j.decision = "На доработку";
+      keepRun(j);
+      event(x.id, "Восстановление", all ? b.join("\n") : b);
+      return true;
+    } catch (e) {
+      if (all) {
+        j.restored = true;
+        j.decision = "На доработку";
+        j.state = "Требуется действие пользователя";
+        keepRun(j);
+      }
+      lock.state = "Ошибка";
+      lock.log = e.message;
+      throw e;
+    } finally {
+      lock.end = Date.now();
+      refresh(x);
+      send();
+      queue();
+    }
+  }
+  if (op === "appendTask") {
+    if (
+      !/^openspec\/changes\/[a-zA-Z0-9_-]+\/tasks\.md$/.test(a) ||
+      !x.info?.changes?.includes(a.split("/")[2]) ||
+      typeof b !== "string" ||
+      !b.trim() ||
+      /[\r\n]/.test(b)
+    )
+      throw Error("Укажите задачу и активное изменение");
+    const old = doc(root, a),
+      text = old || "",
+      nl = text.includes("\r\n") ? "\r\n" : "\n";
+    const next =
+      text +
+      (text && !text.endsWith("\n") ? nl : "") +
+      "- [ ] " +
+      b.trim() +
+      nl;
+    if (tasks(next, a).length !== tasks(text, a).length + 1)
+      throw Error("Проверьте разметку и незакрытые блоки файла");
+    const added = tasks(next, a).at(-1);
+    write(a, old, next);
+    if (c) {
+      x.meta[added.key] = {
+        description: String(c.description || "").slice(0, 8000),
+        priority: String(c.priority || "").slice(0, 80),
+        due: String(c.due || "").slice(0, 10),
+        stage: [0, 1, 2, 3, 4, 5].includes(c.stage) ? c.stage : 1,
+        requires: x.info.items.some((t) => t.key === c.requires)
+          ? [c.requires]
+          : [],
+      };
+      persist();
+    }
+    return;
+  }
   if (op === "run") {
     if (a === "Codex" && (!b || !b.trim())) throw Error("Пустое задание");
-    if (writes.includes(a)) require("./core").checkTarget(root, a);
+    let plan = null;
+    const prior = c?.resume
+      ? jobs.find(
+          (j) =>
+            j.x === x &&
+            j.uid === c.resume &&
+            j.end &&
+            j.confirmedRoot === root &&
+            j.op === a,
+        )
+      : null;
+    if (c?.resume && !prior?.report?.thread) throw Error("Сессия недоступна");
+    if (a === implementOp) {
+      safe(root);
+      if (c?.id || prior?.plan) {
+        c = prior?.plan || c;
+        plan = { id: c.id, revision: c.revision };
+        b = await flow.handle(x, { ...plan, op: "copy", text: b });
+      }
+      b =
+        c?.planning || prior?.planning
+          ? require("./codex").prepare(b)
+          : require("./codex").implementation(b);
+      if (
+        dialog.showMessageBoxSync(win, {
+          type: "warning",
+          title: "Реализация в Codex",
+          buttons: ["Отмена", "Разрешить изменения"],
+          defaultId: 0,
+          cancelId: 0,
+          message:
+            "Разрешить Codex изменять файлы проекта «" +
+            x.name +
+            "» и запускать команды?\n" +
+            root,
+          detail:
+            "Запрос будет передан в Codex CLI. Возможны расходы по тарифу. Перед запуском сохраняются исходники до 128 МиБ. Исключены зависимости, сборки, ссылки, .env и ключи. Сохраните важные правки отдельно.\n\n" +
+            b,
+        }) !== 1
+      )
+        return false;
+      if (
+        !projects.includes(x) ||
+        x.root !== root ||
+        jobs.some((j) => j.x === x && !j.end)
+      )
+        throw Error("Проект изменился или занят");
+    } else if (writes.includes(a)) require("./core").checkTarget(root, a);
     if (a === "Архивировать") {
       let file = "openspec/changes/" + b + "/tasks.md";
       if (tasks(doc(root, file) || "", file).some((t) => !t.done))
@@ -918,13 +1360,22 @@ ipcMain.handle("api", async (_, op, id, a, b, c) => {
           .filter((y) => y !== x && c.includes(y.id))
           .map((y) => y.root),
       ];
-    let ai = a === "Codex";
+    let ai = a === "Codex" || a === implementOp;
+    const setupToken = a === "Инициализация" && b?.token;
+    if (setupToken) require("./flow").verifySetup(root, setupToken);
     jobs.push({
+      setupToken,
+      plan,
+      resumeThread: prior?.report?.thread,
+      planning: !!c?.planning || !!prior?.planning,
+      confirmedRoot: ai ? root : null,
+      accepted: a === "Архивировать" ? c?.accepted : null,
+      changeId: a === "Архивировать" ? b : null,
       uid: crypto.randomUUID(),
       x,
       op: a,
       args: ai ? [] : spec(a, b, c),
-      input: ai ? require("./codex").prepare(b) : null,
+      input: a === implementOp ? b : ai ? require("./codex").prepare(b) : null,
       state: "В очереди",
     });
     queue();
@@ -937,11 +1388,66 @@ app.whenReady().then(async () => {
   db.exec("create table if not exists kv(k text primary key,v text)");
   app.setAppUserModelId("com.electron.specmanager");
   db.exec("pragma secure_delete=on");
-  store = require("./local").vault(db, require("electron").safeStorage);
+  store = await require("./local").vault(db, require("electron").safeStorage);
+  if (!get("flow/version", 0) || !get("delivery/version", 0)) {
+    if (get("projects", []).length) {
+      const backup = p.join(
+        app.getPath("userData"),
+        "before-040-" + Date.now() + ".sqlite",
+      );
+      db.prepare("vacuum into ?").run(backup);
+      const copy = new DatabaseSync(backup, { readOnly: true });
+      try {
+        if (
+          copy.prepare("pragma quick_check").get().quick_check !== "ok" ||
+          !copy.prepare("select k from kv where k='projects'").get()
+        )
+          throw Error("Не удалось проверить резервную копию");
+      } finally {
+        copy.close();
+      }
+    }
+    put("flow/version", 1);
+    put("delivery/version", 1);
+  }
+  flow = require("./flow").controller({
+    get,
+    put,
+    event,
+    send,
+    projects: () => projects,
+    transaction(fn) {
+      db.exec("begin");
+      try {
+        fn();
+        db.exec("commit");
+      } catch (e) {
+        db.exec("rollback");
+        throw e;
+      }
+    },
+  });
   projects = get("projects", []);
   put("projects", projects);
   prefs = get("prefs", {});
   history = get("history", []);
+  for (const uid of get("runs", []).slice(0, 60).reverse()) {
+    const j = get("run/" + uid, null),
+      x = projects.find((y) => y.id === j?.projectId);
+    if (x && j) {
+      if (!j.end) {
+        j.state = "Требуется действие пользователя";
+        j.end = Date.now();
+        j.report = {
+          activity: [],
+          checks: [],
+          answer:
+            "Приложение было закрыто. Сравните файлы перед повторным запуском.",
+        };
+      }
+      jobs.push({ ...j, x });
+    }
+  }
   let { x, y, width, height } = get("bounds", {});
   let bounds = [x, y, width, height].every(Number.isFinite)
     ? { x, y, width, height }
@@ -965,6 +1471,7 @@ app.whenReady().then(async () => {
     ...bounds,
     minWidth: 940,
     minHeight: 620,
+    icon: p.join(__dirname, "specmanager.ico"),
     backgroundColor: "#10141c",
     show: !smoke,
     webPreferences: { preload: p.join(__dirname, "pre.js"), offscreen: smoke },
@@ -976,11 +1483,22 @@ app.whenReady().then(async () => {
     );
   win.webContents.setWindowOpenHandler(() => ({ action: "deny" }));
   win.webContents.on("will-navigate", (e) => e.preventDefault());
-  win.on("close", () => put("bounds", win.getNormalBounds()));
+  win.on("close", (e) => {
+    if (jobs.some((j) => !j.end && j.op === implementOp)) {
+      e.preventDefault();
+      win.show();
+      dialog.showMessageBox(win, {
+        message:
+          "Codex работает. Дождитесь завершения или отмените запуск в операциях.",
+      });
+      return;
+    }
+    put("bounds", win.getNormalBounds());
+  });
   win.on("minimize", () => {
     if (prefs.tray) win.hide();
   });
-  tray = new Tray(await app.getFileIcon(process.execPath));
+  tray = new Tray(p.join(__dirname, "specmanager.ico"));
   tray.on("click", () => win.show());
   tray.setContextMenu(
     Menu.buildFromTemplate([
@@ -988,8 +1506,20 @@ app.whenReady().then(async () => {
       { label: "Выход", click: () => app.quit() },
     ]),
   );
-  if (smoke) prefs = { started: true, page: "Обзор" };
+  if (smoke) prefs = { started: true, page: "Обзор", expert: true };
   await win.loadFile("index.html");
+  if (!smoke && get("release/optIn", false))
+    require("./release")
+      .latest()
+      .then((info) => {
+        if (info.newer) send();
+        if (info.newer)
+          new Notification({
+            title: "Доступна версия " + info.version,
+            body: "Откройте настройки SpecManager для загрузки.",
+          }).show();
+      })
+      .catch(() => {});
   const start = Date.now();
   if (!smoke)
     for (let y of projects)
@@ -1033,7 +1563,7 @@ app.whenReady().then(async () => {
           p.join(process.cwd(), "screen.png"),
           (await win.webContents.capturePage()).toPNG(),
         );
-      } catch(error) {
+      } catch (error) {
         console.error(error);
         app.exit(1);
         return;

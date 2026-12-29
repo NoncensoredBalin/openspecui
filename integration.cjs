@@ -15,6 +15,7 @@ fs.writeFileSync(
 );
 let open = [project, settings, file],
   save = [settings, file];
+dialog.showMessageBoxSync = (_,opts) => opts.message.startsWith("Доверяете") ? 1 : 0;
 dialog.showOpenDialog = async () => ({ filePaths: [open.shift()] });
 dialog.showSaveDialog = async () => ({ filePath: save.shift() });
 let done = false;
@@ -41,7 +42,7 @@ app.once("browser-window-created", (_, win) => {
       Object.assign(log, result);
       win.show();
       win.focus();
-      await new Promise(resolve=>setTimeout(resolve,500))
+      await new Promise((resolve) => setTimeout(resolve, 500));
       fs.writeFileSync(
         p.resolve("editor.png"),
         (await win.webContents.capturePage()).toPNG(),
@@ -53,9 +54,9 @@ app.once("browser-window-created", (_, win) => {
         });
       log.restore =
         done &&
-        require("./local")
-          .vault(db, require("electron").safeStorage)
-          .decode(db.prepare("select v from kv where k='projects'").get().v)
+        (
+          await require("./local").vault(db, require("electron").safeStorage)
+        ).decode(db.prepare("select v from kv where k='projects'").get().v)
           .length === 1;
       log.encryptedBackup =
         db.prepare("select count(*) n from kv where v not like 'dpapi:%'").get()
@@ -79,7 +80,12 @@ async function renderer() {
   await wait(700);
   let x = (await state()).projects[0],
     id = x.id;
-  await call("prefs", null, { started: true, theme: "Светлая" });
+  await call("prefs", null, {
+    expert: true,
+    started: true,
+    theme: "Светлая",
+    folded: ["Тест"],
+  });
   await call(
     "export",
     null,
@@ -139,12 +145,15 @@ async function renderer() {
   let current = (await state()).projects[0];
   log.priority = rows.every((t) => current.meta[t.key].priority === "Важно");
   await wait(1300);
-  click("Проект");
-  [...document.querySelectorAll("section button")]
-    .find((b) => b.textContent === "История")
-    .click();
+  document.querySelector(".project-list button").click();
+  const jump = (value) => {
+    let menu = document.querySelector(".jump");
+    menu.value = value;
+    menu.dispatchEvent(new Event("change"));
+  };
+  jump("История");
   log.timeline = !!document.querySelector("section details");
-  click("Документация");
+  jump("Документация");
   click("README.md");
   await wait(1400);
   log.markdown = !!document.querySelector("dialog h1") && !window.bad;

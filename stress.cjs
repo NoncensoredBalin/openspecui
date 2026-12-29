@@ -28,6 +28,7 @@ if (!repeat) {
   fs.writeFileSync(p.join(project, "node_modules/ignored.md"), "# ignore");
 }
 app.setPath("userData", profile);
+dialog.showMessageBoxSync = (_,opts) => opts.message.startsWith("Доверяете") ? 1 : 0;
 dialog.showOpenDialog = async () => ({ filePaths: [project] });
 let log = repeat ? JSON.parse(fs.readFileSync(resultFile)) : {};
 const wait = (n) => new Promise((r) => setTimeout(r, n));
@@ -40,6 +41,8 @@ setTimeout(() => {
   finish(1);
 }, 60000);
 app.once("browser-window-created", (_, win) => {
+  // Keep the test viewport rendering when another window obscures the monitor.
+  win.webContents.setBackgroundThrottling(false);
   win.webContents.once("did-finish-load", async () => {
     try {
       const js = (code) => win.webContents.executeJavaScript(code);
@@ -76,8 +79,12 @@ app.once("browser-window-created", (_, win) => {
         width: 1240,
         height: 840,
       });
+      win.show();
+      win.focus();
       let start = Date.now();
-      await js("document.querySelector('dialog').close();api.call('add')");
+      await js(
+        "document.querySelector('.mode').click();document.querySelector('dialog .primary').click();api.call('add')",
+      );
       let current;
       for (let n = 0; n < 40; n++) {
         await wait(150);
@@ -108,9 +115,15 @@ app.once("browser-window-created", (_, win) => {
       await js(
         "document.querySelector('.virtual').parentElement.scrollTop=9999999",
       );
-      await wait(350);
-      log.lastVisible = await js(
-        "document.querySelector('.virtual').textContent.includes('Задача 5000')",
+      for (let i = 0; i < 30; i++) {
+        await wait(100);
+        log.lastVisible = await js(
+          "document.querySelector('.virtual').textContent.includes('Задача 5000')",
+        );
+        if (log.lastVisible) break;
+      }
+      log.viewport = await js(
+        "(()=>{const e=document.querySelector('.virtual').parentElement;return [e.scrollTop,e.scrollHeight,e.clientHeight,document.visibilityState]})()",
       );
       assert(log.lastVisible);
       fs.writeFileSync(

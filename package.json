@@ -20,15 +20,15 @@
   "private": true,
   "license": "MIT",
   "repository": "github:NoncensoredBalin/openspecui",
-  "version": "0.3.3",
+  "version": "1.0.0-rc.2",
   "main": "main.js",
   "author": "SpecManager",
   "description": "Центр проектов OpenSpec",
   "scripts": {
     "ui": "esbuild ui.js --bundle --outfile=bundle.js",
-    "build": "node licenses.js && npm run ui && electron-builder --win nsis --x64",
+    "build": "node make-icon.cjs && node licenses.js && npm run ui && electron-builder --win nsis --x64",
     "start": "npm run ui && electron .",
-    "test": "node test.js && node verify.js && node regression.js && node extensions.cjs",
+    "test": "node test.js && node verify.js && node regression.js && node extensions.cjs && node flow-test.cjs && node release-test.cjs",
     "portable": "node portable.cjs"
   },
   "build": {
@@ -37,6 +37,7 @@
     "npmRebuild": false,
     "files": [
       "main.js",
+      "flow.js",
       "LICENSE",
       "core.js",
       "pre.js",
@@ -47,20 +48,25 @@
       "scan.js",
       "recovery.js",
       "local.js",
-      "codex.js"
+      "codex.js",
+      "checkpoint.js",
+      "release.js",
+      "specmanager.ico"
     ],
     "win": {
-      "signAndEditExecutable": false
+      "signExecutable": false,
+      "icon": "specmanager.ico"
     },
     "nsis": {
       "oneClick": false,
       "allowToChangeInstallationDirectory": true,
       "installerLanguages": [
         "ru_RU"
-      ]
+      ],
+      "installerIcon": "specmanager.ico"
     },
     "directories": {
-      "output": "dist/v0.3.3"
+      "output": "dist/v1.0.0-rc.2"
     },
     "appId": "com.electron.specmanager"
   },

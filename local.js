@@ -91,39 +91,103 @@ function reconcile(x, prev, current) {
         });
   return changed;
 }
-function vault(db, storage) {
-  const protectedValue = (v) => typeof v === "string" && v.startsWith("dpapi:");
+async function vault(db, storage) {
+  const crypto = require("node:crypto");
+  const keys = new Map(),
+    legacy = new Map();
   let active = !!db
-    .prepare("select 1 from kv where v like 'dpapi:%' limit 1")
-    .get();
-  const decode = (v) =>
-    JSON.parse(
-      protectedValue(v)
-        ? storage.decryptString(Buffer.from(v.slice(6), "base64"))
-        : v,
+      .prepare("select 1 from kv where v like 'dpapi:%' limit 1")
+      .get(),
+    current;
+  async function preload(rows) {
+    for (const { v } of rows) {
+      if (typeof v !== "string" || !v.startsWith("dpapi:")) continue;
+      if (v.startsWith("dpapi:v2:")) {
+        const token = v.split(":")[2];
+        if (!keys.has(token))
+          keys.set(
+            token,
+            Buffer.from(
+              (await storage.decryptStringAsync(Buffer.from(token, "base64")))
+                .result,
+              "base64",
+            ),
+          );
+      } else if (!legacy.has(v))
+        legacy.set(
+          v,
+          (await storage.decryptStringAsync(Buffer.from(v.slice(6), "base64")))
+            .result,
+        );
+    }
+  }
+  async function allocate() {
+    const key = crypto.randomBytes(32);
+    current = (
+      await storage.encryptStringAsync(key.toString("base64"))
+    ).toString("base64");
+    keys.set(current, key);
+  }
+  if (active) {
+    await preload(db.prepare("select v from kv where v like 'dpapi:%'").all());
+    current = keys.keys().next().value;
+    if (!current) await allocate();
+  }
+  function decode(v) {
+    if (!v.startsWith("dpapi:")) return JSON.parse(v);
+    if (!v.startsWith("dpapi:v2:")) return JSON.parse(legacy.get(v));
+    const [, , token, data] = v.split(":"),
+      raw = Buffer.from(data, "base64");
+    if (raw.length <= 28)
+      throw Error("Повреждённая запись в защищённом профиле");
+    const decipher = crypto.createDecipheriv(
+      "aes-256-gcm",
+      keys.get(token),
+      raw.subarray(0, 12),
+      { authTagLength: 16 },
     );
-  const put = (k, v) => {
+    decipher.setAuthTag(raw.subarray(-16));
+    return JSON.parse(
+      Buffer.concat([
+        decipher.update(raw.subarray(12, -16)),
+        decipher.final(),
+      ]).toString("utf8"),
+    );
+  }
+  function put(k, v) {
     let data = JSON.stringify(v);
-    if (active)
-      data = "dpapi:" + storage.encryptString(data).toString("base64");
+    if (active) {
+      const iv = crypto.randomBytes(12),
+        cipher = crypto.createCipheriv("aes-256-gcm", keys.get(current), iv);
+      data =
+        "dpapi:v2:" +
+        current +
+        ":" +
+        Buffer.concat([
+          iv,
+          cipher.update(data, "utf8"),
+          cipher.final(),
+          cipher.getAuthTag(),
+        ]).toString("base64");
+    }
     db.prepare("replace into kv values(?,?)").run(k, data);
-  };
-  function toggle(on) {
-    if (on && !storage.isEncryptionAvailable())
-      throw Error("Защита Windows недоступна");
+  }
+  async function toggle(on) {
+    if (on && !current) await allocate();
+    const was = active;
     db.exec("begin immediate");
-    let was = active;
     try {
-      let rows = db.prepare("select k,v from kv").all();
+      const rows = db.prepare("select k,v from kv").all();
       active = on;
-      for (let { k, v } of rows) put(k, decode(v));
+      for (const { k, v } of rows) put(k, decode(v));
       db.exec("commit");
+      legacy.clear();
     } catch (e) {
       active = was;
       db.exec("rollback");
       throw e;
     }
   }
-  return { decode, put, toggle, active: () => active };
+  return { decode, put, toggle, preload, active: () => active };
 }
 module.exports = { lookup, reconcile, vault };

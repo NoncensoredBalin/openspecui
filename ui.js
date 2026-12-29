@@ -1,3 +1,258 @@
+import { simple } from "./simple";
+let attachSimple,
+  updates = false;
+function taskForm(x, n) {
+  const input = field("", "Что нужно сделать?"),
+    description = field("", "Что считать выполнением?", true),
+    due = field(),
+    priority = select(["Обычный", "Высокий", "Срочно", "Низкий"]),
+    stage = select(cols.slice(0, 6), cols[1]),
+    dependency = el(
+      "select",
+      new Option("Без зависимости", ""),
+      ...items(x)
+        .filter((t) => !t.done)
+        .map((t) => new Option(t.name, t.key)),
+    );
+  due.type = "date";
+  const add = main("Добавить", async () => {
+    await call(
+      "appendTask",
+      x.id,
+      "openspec/changes/" + n + "/tasks.md",
+      input.value,
+      {
+        description: description.value,
+        due: due.value,
+        priority: priority.value,
+        stage: stage.selectedIndex,
+        requires: dependency.value,
+      },
+    );
+    D.close();
+    toast("Задача добавлена");
+  });
+  input.onkeydown = (e) => {
+    if (e.key === "Enter" && input.value.trim()) add.click();
+  };
+  modal(
+    "Новая задача · " + x.name,
+    small(n),
+    label("Название задачи", input),
+    el(
+      "details",
+      el("summary", "Описание, статус, срок и зависимость"),
+      label("Описание", description),
+      row(
+        label("Статус", stage),
+        label("Приоритет", priority),
+        label("Срок", due),
+      ),
+      label("Сначала выполнить", dependency),
+    ),
+    add,
+  );
+  input.focus();
+}
+function runDetails(j) {
+  const report = j.report,
+    x = find(j.id);
+  if (!report || !x)
+    return j.log
+      ? el("details", el("summary", "Подробности"), pre(j.log))
+      : null;
+  const more = (title, ...nodes) =>
+    el("details", el("summary", title), ...nodes);
+  const files = (j.files || []).map((v) =>
+    btn(
+      v.type + " · " + v.file,
+      async () => {
+        const data = await call("previewSource", j.id, j.uid, v.file);
+        modal(
+          v.file,
+          pre(data.diff),
+          data.matches
+            ? btn(
+                v.type === "Добавлен"
+                  ? "Удалить созданный файл"
+                  : "Вернуть предыдущую версию",
+                async () => {
+                  if (await call("restoreSource", j.id, j.uid, v.file)) {
+                    D.close();
+                    toast("Восстановлено");
+                  }
+                },
+              )
+            : small("Файл изменился после запуска. Восстановление отключено."),
+        );
+      },
+      "doc-link",
+    ),
+  );
+  const follow = () => {
+    const input = field("", "Ваш ответ или уточнение", true);
+    modal(
+      "Продолжить сессию · " + x.name,
+      small("Отдельный запрос в Codex CLI. Возможны расходы по тарифу."),
+      input,
+      main("Отправить", async () => {
+        if (!input.value.trim()) return;
+        if (
+          j.op === "Codex" &&
+          !confirm("Передать текст Codex для анализа проекта?")
+        )
+          return;
+        await run(x, j.op, input.value, { resume: j.uid });
+      }),
+    );
+  };
+  return div(
+    "run-report",
+    j.backup
+      ? small(
+          "В снимке " +
+            j.backup.count +
+            " файлов · исключено файлов и каталогов " +
+            j.backup.excluded,
+        )
+      : null,
+    !j.end && j.finishedProcess
+      ? small("Сравниваем файлы и проверяем изменения…")
+      : null,
+    report.error
+      ? pre(report.error)
+      : j.state === "Ошибка"
+        ? pre(
+            j.log?.includes("Нет в PATH")
+              ? "Codex CLI не найден. Проверьте версии инструментов в настройках."
+              : j.log?.slice(-500) || "Ошибка запуска",
+          )
+        : null,
+    report.answer
+      ? pre(report.answer)
+      : small(
+          j.end
+            ? "Ответ не получен. Проверьте журнал."
+            : report.activity.at(-1) || "Ожидание событий Codex…",
+        ),
+    report.activity.length
+      ? more("Ход работы", ...report.activity.map((t) => small(t)))
+      : null,
+    ...(j.audits || []).map((t) =>
+      more(
+        (t.ok ? "✓ Пройдено · " : "Проверьте · ") + t.label,
+        pre(t.log || "Ошибок нет"),
+      ),
+    ),
+    report.checks.length
+      ? more(
+          "Команды проверок · " + report.checks.length,
+          ...report.checks.map((t) => pre(t)),
+        )
+      : small("Запуск тестов не подтверждён"),
+    files.length
+      ? more(
+          "Изменения за время работы · " + files.length,
+          small(
+            "Включая возможные внешние правки. Выберите файл для сравнения.",
+          ),
+          files.length > 1 && j.end
+            ? btn("Вернуть все файлы (" + files.length + ")", async () => {
+                if (await call("restoreAll", j.id, j.uid)) {
+                  D.close();
+                  toast("Файлы восстановлены");
+                }
+              })
+            : null,
+          ...files,
+        )
+      : j.files
+        ? small("Изменений в снимке нет")
+        : null,
+    j.end
+      ? row(
+          j.backup && !j.files
+            ? btn("Сравнить с текущими файлами", () =>
+                call("compareSource", j.id, j.uid),
+              )
+            : null,
+          j.report.thread ? btn("Ответить или продолжить", follow) : null,
+          j.files &&
+            j.state !== "Ошибка" &&
+            !j.cancel &&
+            !j.restored &&
+            !j.audits?.some((t) => !t.ok) &&
+            j.exitCode === 0 &&
+            j.decision !== "Принято"
+            ? btn("Принять работу", () => {
+                if (
+                  confirm(
+                    "Проверили результат и тесты? Задание OpenSpec принимается отдельно.",
+                  )
+                )
+                  return call("decisionRun", j.id, j.uid, "Принято");
+              })
+            : null,
+          j.files && !j.restored && j.decision !== "На доработку"
+            ? btn("На доработку", () =>
+                call("decisionRun", j.id, j.uid, "На доработку"),
+              )
+            : null,
+          x.info?.os
+            ? btn("Проверить OpenSpec", () => run(x, "Проверить"))
+            : null,
+        )
+      : null,
+    more("Технический журнал", pre(j.log)),
+  );
+}
+function operations() {
+  for (const dismiss of visibleJobs.values()) dismiss();
+  S.append(
+    title("Запуски и результаты"),
+    !J.length && !H.some((h) => h.log) ? small("Операций пока нет") : "",
+    ...J.slice()
+      .reverse()
+      .map((j) => {
+        const entry = box(
+          row(
+            el("strong", find(j.id)?.name || "Проект отключён"),
+            el("span", j.op),
+            el("span", j.decision || j.state),
+            j.start
+              ? small(
+                  date(j.start) +
+                    " · " +
+                    Math.round(((j.end || Date.now()) - j.start) / 1000) +
+                    " с",
+                )
+              : null,
+            !j.end && j.op !== "Восстановление исходника"
+              ? btn("Отмена", () => call("cancel", null, j.uid))
+              : null,
+          ),
+          runDetails(j),
+        );
+        entry.id = "job-" + j.uid;
+        entry.tabIndex = -1;
+        return entry;
+      }),
+    el(
+      "details",
+      el("summary", "Ранее в журнале"),
+      ...H.filter(
+        (h) =>
+          h.log &&
+          !J.some(
+            (j) =>
+              j.id === h.id &&
+              j.op === h.msg &&
+              Math.abs(j.end - h.time) < 1000,
+          ),
+      ).map(eventRow),
+    ),
+  );
+}
 import { marked } from "marked";
 import clean from "dompurify";
 import { createPatch } from "diff";
@@ -119,6 +374,71 @@ function select(arr, val, fn) {
   e.onchange = () => fn?.(e.value);
   return e;
 }
+const notices = div("notices");
+notices.setAttribute("aria-live", "polite");
+notices.setAttribute("aria-relevant", "additions text");
+document.body.append(notices);
+notices.append($("#toast"));
+const visibleJobs = new Map();
+function showJob(j) {
+  const key = j.uid;
+  visibleJobs.get(key)?.();
+  const failed =
+    j.state === "Ошибка" || j.state === "Требуется действие пользователя";
+  const duration =
+    j.start && j.end
+      ? " · " +
+        ((j.end - j.start) / 1000).toLocaleString("ru-RU", {
+          maximumFractionDigits: 1,
+        }) +
+        " с"
+      : "";
+  const close = btn("×", dismiss, "notice-close");
+  close.title = "Скрыть уведомление";
+  close.setAttribute("aria-label", close.title);
+  const details = btn("Подробнее", () => {
+    dismiss();
+    go(null, "Операции");
+    const entry = document.getElementById("job-" + key);
+    entry?.scrollIntoView({ block: "start" });
+    entry?.focus({ preventScroll: true });
+  });
+  const card = div(
+    "job-notice",
+    row(
+      el("strong", (find(j.id)?.name || "Проект недоступен") + " · " + j.op),
+      close,
+    ),
+    row(el("span", j.state + duration), details),
+  );
+  card.dataset.state = failed
+    ? "error"
+    : !j.end
+      ? "busy"
+      : j.state === "Отменено"
+        ? "cancelled"
+        : "done";
+  let timeout;
+  function dismiss() {
+    clearTimeout(timeout);
+    visibleJobs.delete(key);
+    card.remove();
+  }
+  function schedule() {
+    clearTimeout(timeout);
+    timeout = setTimeout(
+      () => {
+        if (D.open || card.matches(":hover, :focus-within")) schedule();
+        else dismiss();
+      },
+      failed ? 10000 : 4200,
+    );
+  }
+  visibleJobs.set(key, dismiss);
+  if (visibleJobs.size > 1) visibleJobs.values().next().value();
+  notices.append(card);
+  schedule();
+}
 function toast(s) {
   let e = $("#toast");
   e.textContent = s;
@@ -184,16 +504,22 @@ function settings(x) {
       btn(x.star ? "Убрать из избранного" : "В избранное", () =>
         edit(x, { star: !x.star }),
       ),
-      btn("Сменить путь", () => call("add", x.id)),
-      btn(x.archive ? "Вернуть" : "В архив", () =>
-        edit(x, { archive: !x.archive }),
+    ),
+    el(
+      "details",
+      el("summary", "Перенос, архив и отключение проекта"),
+      row(
+        btn("Сменить путь", () => call("add", x.id)),
+        btn(x.archive ? "Вернуть" : "В архив", () =>
+          edit(x, { archive: !x.archive }),
+        ),
+        btn("Отключить", async () => {
+          if (confirm("Отключить без удаления файлов?")) {
+            await call("remove", x.id);
+            go(null);
+          }
+        }),
       ),
-      btn("Отключить", async () => {
-        if (confirm("Отключить без удаления файлов?")) {
-          await call("remove", x.id);
-          go(null);
-        }
-      }),
     ),
   );
 }
@@ -232,6 +558,42 @@ function linked(x) {
       y.links?.some((l) => l.id === x.id),
   ).map((y) => y.name);
 }
+function needsSetup(x) {
+  return !x.archive && x.info?.stamp && !x.info.error && !x.info.os;
+}
+function setupButton(x) {
+  const action = btn(
+    "Инициализировать OpenSpec",
+    () => run(x, "Инициализация"),
+    "primary setup",
+  );
+  action.title = "Показать план изменений для " + x.name;
+  return action;
+}
+function setupPanel(projects) {
+  const pending = projects.filter(needsSetup);
+  if (!pending.length) return;
+  const action = setupButton(pending[0]);
+  const choices = select(pending.map((x) => x.name + " · " + x.root));
+  choices.setAttribute("aria-label", "Проект для инициализации OpenSpec");
+  choices.onchange = () =>
+    (action.title =
+      "Показать план изменений для " + pending[choices.selectedIndex].name);
+  action.onclick = () => run(pending[choices.selectedIndex], "Инициализация");
+  S.append(
+    div(
+      "setup-panel",
+      div(
+        "",
+        el("strong", "OpenSpec не настроен"),
+        small(
+          "Связи между проектами не создают файлы OpenSpec. Сначала вы увидите план изменений.",
+        ),
+      ),
+      row(projects.length > 1 ? choices : null, action),
+    ),
+  );
+}
 function card(x) {
   let { a, n, i, status, dirty, pct } = summary(x),
     bar = el("progress");
@@ -254,6 +616,7 @@ function card(x) {
           "   ·   " +
           status +
           (dirty ? "   • Есть правки" : "")),
+    needsSetup(x) ? setupButton(x) : null,
     small(i.commits?.[0]?.split("\t")[1] || "Нет коммита"),
     bar,
     a.length
@@ -282,7 +645,7 @@ function card(x) {
     small(i.warnings?.join(", ")),
     row(
       btn("Доска", () => go(x, "Задачи")),
-      btn("Проверить", () => run(x, "Проверить")),
+      i.os ? btn("Проверить", () => run(x, "Проверить")) : null,
       btn("Контекст", () => report([x])),
     ),
   );
@@ -381,7 +744,7 @@ function dashboard() {
         "table",
         el(
           "tr",
-          ["Проект", "Группа", "Ветка", "Задачи", "Проверка"].map((s) =>
+          ["Проект", "Группа", "Ветка", "Задачи", "OpenSpec"].map((s) =>
             el("th", s),
           ),
         ),
@@ -393,7 +756,9 @@ function dashboard() {
               x.groups,
               summary(x).status,
               summary(x).n + "/" + items(x).length,
-              x.check,
+              needsSetup(x)
+                ? setupButton(x)
+                : x.check || (x.info?.os ? "Подключён" : "—"),
             ].map((v) => el("td", v)),
           ),
         ),
@@ -406,6 +771,7 @@ function dashboard() {
           btn(x.name, () => go(x)),
           small(x.root),
           summary(x).status,
+          needsSetup(x) ? setupButton(x) : null,
         ),
       ),
     );
@@ -444,12 +810,18 @@ async function run(x, op, name, schema) {
   if (["Инициализация", "Обновить"].includes(op)) {
     let plan = await call("preview", x.id, op);
     modal(
-      op + " · " + x.name,
+      op + " OpenSpec · " + x.name,
       small(x.root),
+      op === "Инициализация"
+        ? el(
+            "p",
+            "OpenSpec подготовит папки спецификаций и изменений, а также инструкции для Codex только в этом проекте. Связанные проекты останутся без изменений.",
+          )
+        : null,
       pre(plan),
       main("Подтвердить изменения", async () => {
         await call("run", x.id, op);
-        go(null, "Операции");
+        D.close();
       }),
     );
     return;
@@ -493,7 +865,9 @@ async function run(x, op, name, schema) {
     )
   )
     return;
-  return call("run", x.id, op, name, schema).then(() => go(null, "Операции"));
+  const trigger = D.open ? D.firstElementChild : null;
+  if ((await call("run", x.id, op, name, schema)) === false) return;
+  if (trigger && trigger === D.firstElementChild) D.close();
 }
 async function snapshots(x) {
   let list = await call("snapshots", x.id);
@@ -521,33 +895,38 @@ async function snapshots(x) {
   );
 }
 function changes(x) {
-  let key = field("", "Имя Workset, Store или пресета");
-  S.append(
-    el(
-      "details",
-      el("summary", "Дополнительные команды OpenSpec"),
-      row(
-        ...[
-          "Зарегистрировать Store",
-          "Отвязать Store",
-          "Забыть Store",
-          "Удалить Workset",
-          "Обновить Presets",
-        ].map((op) => btn(op, () => run(x, op, key.value))),
-      ),
-      small(
-        "Укажите имя в поле ниже. Для регистрации выберите папку готового Store.",
-      ),
+  const name = field("", "Например, add-search"),
+    schema = field("", "По умолчанию"),
+    key = field("", "Название");
+  const commands = (...labels) => labels.map((op) => btn(op, () => run(x, op)));
+  const named = (...labels) =>
+    labels.map((op) => btn(op, () => run(x, op, key.value)));
+  const advanced = el(
+    "details",
+    el("summary", "Настройка и диагностика OpenSpec"),
+    row(
+      btn("Конфигурация", () => editor(x, "openspec/config.yaml")),
+      ...commands("Диагностика", "Схемы"),
+      btn("Снимки документов", () => snapshots(x)),
+    ),
+    row(
+      btn("План обновления", () => run(x, "План")),
+      btn("Обновить OpenSpec", () => run(x, "Обновить")),
+      x.info?.os
+        ? btn("Повторная инициализация", () => run(x, "Инициализация"))
+        : null,
     ),
   );
-  S.append(
-    title("Снимки и рабочие наборы"),
+  const tools = el(
+    "details",
+    el("summary", "Хранилища, рабочие наборы и пресеты"),
+    label("Имя Workset, Store или пресета", key),
     row(
-      btn("Снимки", () => snapshots(x)),
-      btn("Проверка Store", () => run(x, "Проверка Store")),
-      btn("Привязать Store", () => run(x, "Привязать Store")),
-      key,
-      btn("Подключить Preset", () => run(x, "Подключить Preset", key.value)),
+      ...commands("Stores", "Проверка Store", "Привязать Store"),
+      ...named("Зарегистрировать Store", "Отвязать Store", "Забыть Store"),
+    ),
+    row(
+      ...commands("Worksets"),
       btn("Создать Workset", () => {
         let chosen = new Set([x.id]);
         modal(
@@ -566,36 +945,35 @@ function changes(x) {
           ),
         );
       }),
+      ...named("Удалить Workset"),
     ),
-  );
-
-  let name = field("", "add-search"),
-    schema = field("", "Схема по умолчанию");
-  S.append(
-    title("Управление OpenSpec"),
     row(
-      ...[
-        "Инициализация",
-        "План",
-        "Обновить",
-        "Проверить",
-        "Диагностика",
-        "Схемы",
-        "Stores",
-        "Worksets",
-        "Presets",
-      ].map((s) => btn(s, () => run(x, s))),
+      ...commands("Presets"),
+      ...named("Подключить Preset", "Обновить Presets"),
     ),
     small(
-      "План показывает изменения обновления. Для Preset выберите папку с presets/. Для Store с checkout: dedicated укажите отдельную рабочую копию. Подключите её как проект для записи.",
-    ),
-    row(
-      name,
-      schema,
-      main("Создать", () => run(x, "Создать", name.value, schema.value)),
-      btn("Конфигурация", () => editor(x, "openspec/config.yaml")),
+      "Для Preset выберите папку с presets/. Для Store с checkout: dedicated подключите отдельную рабочую копию как проект.",
     ),
   );
+  S.append(
+    title("Изменения OpenSpec"),
+    row(
+      main("＋ Новое изменение", () => {
+        modal(
+          "Новое изменение · " + x.name,
+          label("Название латиницей через дефис", name),
+          label("Схема (необязательно)", schema),
+          main("Создать", () => run(x, "Создать", name.value, schema.value)),
+        );
+        name.focus();
+      }),
+      btn("Проверить", () => run(x, "Проверить")),
+    ),
+    advanced,
+    tools,
+  );
+  if (!x.info?.changes?.length)
+    S.append(small(x.info?.error || "Активных изменений нет"));
   for (let n of x.info?.changes || []) {
     let dir = "openspec/changes/" + n + "/";
     S.append(
@@ -611,7 +989,13 @@ function changes(x) {
           ),
         ),
         ...docs(x)
-          .filter((d) => d.startsWith(dir))
+          .filter(
+            (d) =>
+              d.startsWith(dir) &&
+              !["proposal.md", "design.md", "tasks.md"].includes(
+                d.slice(dir.length),
+              ),
+          )
           .map((d) => btn(d, () => editor(x, d))),
       ),
     );
@@ -685,13 +1069,15 @@ function detail(t) {
     small(t.file),
     row(
       btn("Открыть файл", () => editor(t.x, t.file)),
-      btn("Реализовать в Codex", () =>
-        report(
-          [t.x],
-          "Реализовать задачу",
-          t.name + "\n" + (t.m.description || ""),
-        ),
-      ),
+      F.expert
+        ? btn("Реализовать в Codex", () =>
+            report(
+              [t.x],
+              "Реализовать задачу",
+              t.name + "\n" + (t.m.description || ""),
+            ),
+          )
+        : null,
     ),
     row(
       sub,
@@ -717,7 +1103,7 @@ function detail(t) {
     ),
     ...a,
     ...(t.m.thread || []).map((v) => box(small(date(v.time)), v.text)),
-    comment,
+    label("Новый комментарий", comment),
     main("Сохранить", async () => {
       let thread = [...(t.m.thread || [])];
       if (comment.value.trim())
@@ -769,20 +1155,40 @@ function renderLane(lane, list, view) {
   observer.observe(lane);
 }
 function board(a) {
+  const project = el("select");
+  project.add(new Option("Все проекты", ""));
+  for (const x of a) {
+    const duplicate = a.some((y) => y !== x && y.name === x.name);
+    project.add(new Option(duplicate ? x.name + " · " + x.root : x.name, x.id));
+  }
+  if (!X) {
+    const current = a.find((x) => String(x.id) === F.boardProject);
+    if (current) {
+      project.value = current.id;
+      a = [current];
+    }
+    project.onchange = () => {
+      pref({ boardProject: project.value });
+      render();
+    };
+  }
   let status = select(["Все статусы", ...cols], F.boardStatus, (v) => {
     pref({ boardStatus: v });
     render();
   });
-  S.append(status);
-
   let all = a
     .flatMap(items)
+    .filter(
+      (t) => !status.selectedIndex || t.stage === status.selectedIndex - 1,
+    )
     .filter((t) =>
       match(t.name, t.group, t.file, t.m.tags, t.m.priority, t.x.name),
     );
-  let board = div("board"),
+  const board = div("board"),
     selected = new Set(),
-    target = select(cols);
+    count = el("strong"),
+    bulk = div("row bulk-actions");
+  bulk.hidden = true;
   cols.forEach((s, i) => {
     if (status.selectedIndex && status.selectedIndex !== i + 1) return;
     let list = all.filter((t) => t.stage === i),
@@ -814,11 +1220,14 @@ function board(a) {
       e.append(small([t.m.priority, t.m.tags, t.m.due].join(" ")));
       let mark = field();
       mark.type = "checkbox";
+      mark.setAttribute("aria-label", "Выбрать задачу «" + t.name + "»");
       mark.checked = selected.has(t);
       mark.onclick = (ev) => {
         ev.stopPropagation();
         if (mark.checked) selected.add(t);
         else selected.delete(t);
+        bulk.hidden = !selected.size;
+        count.textContent = "Выбрано: " + selected.size;
       };
       let missing = t.m.requires?.filter(
         (k) => !items(t.x).some((v) => v.key === k && v.done),
@@ -862,32 +1271,33 @@ function board(a) {
     });
     board.append(lane);
   });
-  S.append(
-    row(
-      target,
-      btn("Изменить поля", () => {
-        if (!selected.size) return toast("Выберите задачи");
-        let due = field(),
-          priority = field("", "Приоритет"),
-          tags = field("", "Метки");
-        due.type = "date";
-        modal(
-          "Изменить отмеченные задачи",
-          small("Заполненные поля заменят текущие значения"),
-          row(priority, tags, due),
-          main("Применить", async () => {
-            await call(
-              "bulk",
-              null,
-              [...selected].map((t) => ({ id: t.x.id, key: t.key })),
-              { priority: priority.value, due: due.value, tags: tags.value },
-            );
-            D.close();
-          }),
-        );
-      }),
-      btn("Перенести отмеченные", async () => {
-        if (!selected.size) return toast("Выберите задачи");
+  bulk.append(
+    count,
+    btn("Изменить поля", () => {
+      if (!selected.size) return toast("Выберите задачи");
+      let due = field(),
+        priority = field("", "Приоритет"),
+        tags = field("", "Метки");
+      due.type = "date";
+      modal(
+        "Изменить отмеченные задачи",
+        small("Заполненные поля заменят текущие значения"),
+        row(priority, tags, due),
+        main("Применить", async () => {
+          await call(
+            "bulk",
+            null,
+            [...selected].map((t) => ({ id: t.x.id, key: t.key })),
+            { priority: priority.value, due: due.value, tags: tags.value },
+          );
+          D.close();
+        }),
+      );
+    }),
+    btn("Перенести отмеченные", () => {
+      const target = select(["Выберите колонку", ...cols]);
+      const apply = main("Перенести", async () => {
+        if (!target.selectedIndex) return;
         await call(
           "batch",
           null,
@@ -897,9 +1307,36 @@ function board(a) {
             key: t.key,
             revision: t.revision,
           })),
-          target.selectedIndex,
+          target.selectedIndex - 1,
         );
-      }),
+        D.close();
+      });
+      apply.disabled = true;
+      target.onchange = () => (apply.disabled = !target.selectedIndex);
+      modal(
+        "Перенос задач · " + selected.size,
+        label("Куда перенести", target),
+        apply,
+      );
+    }),
+    btn("Снять выделение", () => {
+      selected.clear();
+      board
+        .querySelectorAll("input[type=checkbox]")
+        .forEach((mark) => (mark.checked = false));
+      bulk.hidden = true;
+    }),
+  );
+  const current = !X && project.value ? a[0] : null;
+  const files = a.flatMap((x) =>
+    (x.info?.changes || []).map((n) => ({ x, n })),
+  );
+  S.append(
+    div(
+      "row board-filters",
+      X ? null : label("Проект", project),
+      label("Статус", status),
+      small("Задач: " + all.length),
       btn("Экспорт Markdown", () =>
         download(
           "tasks.md",
@@ -911,19 +1348,40 @@ function board(a) {
             .join("\n"),
         ),
       ),
-      ...a.flatMap((x) =>
-        (x.info?.changes || []).map((n) =>
-          btn("＋ " + n, () =>
-            editor(x, "openspec/changes/" + n + "/tasks.md"),
-          ),
-        ),
-      ),
+      files.length
+        ? main("Добавить задачу", () => {
+            const open = ({ x, n }) => taskForm(x, n);
+            if (files.length === 1) return open(files[0]);
+            modal(
+              "Выберите изменение OpenSpec",
+              ...files.map(({ x, n }) =>
+                btn(
+                  x.name + " · " + n + " · " + x.root,
+                  () => open({ x, n }),
+                  "doc-link",
+                ),
+              ),
+            );
+          })
+        : null,
     ),
+    bulk,
     small(
-      "Перенесите карточку в другую колонку. Новые задачи добавляются в tasks.md строками «- [ ] Название».",
+      all.length
+        ? "Для массовых действий отметьте карточки."
+        : status.selectedIndex || Q.value
+          ? "Нет задач по выбранным фильтрам."
+          : files.length
+            ? "Нажмите «Добавить задачу» и введите название."
+            : "Чтобы добавить задачи, откройте проект и создайте изменение OpenSpec.",
     ),
     board,
   );
+  if (current && needsSetup(current)) board.before(setupButton(current));
+  else if ((current || X)?.info?.os && !files.length)
+    board.before(
+      btn("Открыть изменения OpenSpec", () => go(current || X, "Изменения")),
+    );
 }
 const rules =
   "# Правила проекта\n\nВ начале сессии восстанови контекст по Git и OpenSpec. Изучи спецификации до правок. Сохраняй архитектуру, проверяй связанные проекты. Веди документацию на русском, фиксируй решения. Обновляй tasks.md по факту, запускай тесты и подготовь итоговый отчёт.";
@@ -1316,6 +1774,7 @@ function relationship(source, link) {
   );
 }
 function graph(x) {
+  if (!x) setupPanel(P);
   const all = P.flatMap((a) =>
     (a.links || []).map((l) => ({ a, b: find(l.id), l })),
   ).filter((e) => e.b);
@@ -1782,31 +2241,97 @@ async function templates(x, q) {
 }
 function options() {
   S.append(
-    title("Шаблоны и защита данных"),
     row(
-      btn("Каталог шаблонов", () => templates()),
-      btn(
-        protectedProfile
-          ? "Отключить защиту Windows"
-          : "Защитить данные Windows",
-        async () => {
-          if (
-            confirm(
-              protectedProfile
-                ? "Хранить значения SQLite открыто?"
-                : "Зашифровать значения в SQLite средствами Windows? Восстановление новых копий потребует того же профиля Windows. Сохраните переносимую копию заранее.",
-            )
-          ) {
-            await call("protect", null, !protectedProfile);
-            await sync();
-          }
-        },
+      btn("Проверить обновления", async () => {
+        const text = await call("releaseInfo");
+        if (text)
+          modal(
+            "Обновления",
+            pre(
+              "Установлена · " +
+                text.current +
+                "\nПоследняя стабильная · " +
+                text.version,
+            ),
+            text.asset
+              ? main("Загрузить обновление", async () => {
+                  if (await call("getUpdate", null, text.version)) D.close();
+                })
+              : null,
+            btn("Открыть релизы на GitHub", () => call("releases")),
+          );
+      }),
+      btn("Автопроверка · " + (updates ? "вкл" : "выкл"), () =>
+        call("updatePreference"),
       ),
-    ),
-    small(
-      "Защита распространяется на значения SQLite. Экспорт JSON, CSV и Markdown остаётся открытым.",
+      btn("Версии инструментов", async () => {
+        const values = await call("tools");
+        modal(
+          "Доступность инструментов",
+          ...values.map((t, i) =>
+            pre(["Git", "Node.js", "Codex CLI", "OpenSpec"][i] + " · " + t.log),
+          ),
+        );
+      }),
+      btn("Как начать", () => {
+        const steps = [
+          [
+            "Подключите проект",
+            "Выберите папку. Проверьте путь и список файлов перед подготовкой.",
+          ],
+          [
+            "Опишите цель",
+            "В новом задании выберите план, самостоятельную реализацию или анализ.",
+          ],
+          [
+            "Проверьте результат",
+            "В операциях изучите ответ, тесты и сравнение файлов. Отмена не откатывает изменения.",
+          ],
+        ];
+        const step = (i) =>
+          modal(
+            "Начало работы · " + (i + 1) + " из 3",
+            title(steps[i][0]),
+            el("p", steps[i][1]),
+            row(
+              i ? btn("Назад", () => step(i - 1)) : null,
+              main(i === 2 ? "На рабочий стол" : "Дальше", () =>
+                i === 2 ? go(null) : step(i + 1),
+              ),
+            ),
+          );
+        step(0);
+      }),
     ),
   );
+
+  if (F.expert)
+    S.append(
+      title("Шаблоны и защита данных"),
+      row(
+        btn("Каталог шаблонов", () => templates()),
+        btn(
+          protectedProfile
+            ? "Отключить защиту Windows"
+            : "Защитить данные Windows",
+          async () => {
+            if (
+              confirm(
+                protectedProfile
+                  ? "Хранить значения SQLite открыто?"
+                  : "Зашифровать значения в SQLite средствами Windows? Восстановление новых копий потребует того же профиля Windows. Сохраните переносимую копию заранее.",
+              )
+            ) {
+              await call("protect", null, !protectedProfile);
+              await sync();
+            }
+          },
+        ),
+      ),
+      small(
+        "Защита распространяется на значения SQLite. Экспорт JSON, CSV и Markdown остаётся открытым.",
+      ),
+    );
   let template = field(F.template, "", true),
     r = field(F.rules || rules, "", true);
   S.append(
@@ -1831,36 +2356,56 @@ function options() {
         }),
       ),
     ),
-    title("Инструкции для разработки"),
-    label("Общий шаблон Codex", template),
-    label("Правила AGENTS.md", r),
-    main("Сохранить", () =>
-      pref({ template: template.value, rules: r.value }).then(() =>
-        toast("Сохранено"),
+  );
+  if (!F.expert) {
+    S.append(
+      title("Резервная копия"),
+      btn("Сохранить копию данных", () => download("manager.sqlite")),
+      small(
+        "Восстановление, защита данных и управление шаблонами доступны в экспертном режиме.",
       ),
-    ),
-    title("Данные"),
-    row(
-      btn("Экспорт настроек", () => download("prefs.json", JSON.stringify(F))),
-      btn("Импорт настроек", () => call("import", null, "prefs")),
-      btn("Реестр", () =>
-        download(
-          "projects.json",
-          JSON.stringify(
-            P.map(({ name, root, groups }) => ({ name, root, groups })),
-          ),
+    );
+    return;
+  }
+  S.append(
+    el(
+      "details",
+      el("summary", "Инструкции для разработки"),
+      label("Общий шаблон Codex", template),
+      label("Правила AGENTS.md", r),
+      main("Сохранить", () =>
+        pref({ template: template.value, rules: r.value }).then(() =>
+          toast("Сохранено"),
         ),
       ),
-      btn("Копия SQLite", () => download("manager.sqlite")),
-      btn("Восстановить", () => {
-        if (
-          confirm(
-            "Заменить реестр и перезапустить? Выбирайте только собственные доверенные копии.",
+    ),
+    el(
+      "details",
+      el("summary", "Резервные копии, импорт и экспорт"),
+      row(
+        btn("Экспорт настроек", () =>
+          download("prefs.json", JSON.stringify(F)),
+        ),
+        btn("Импорт настроек", () => call("import", null, "prefs")),
+        btn("Реестр", () =>
+          download(
+            "projects.json",
+            JSON.stringify(
+              P.map(({ name, root, groups }) => ({ name, root, groups })),
+            ),
+          ),
+        ),
+        btn("Копия SQLite", () => download("manager.sqlite")),
+        btn("Восстановить", () => {
+          if (
+            confirm(
+              "Заменить реестр и перезапустить? Выбирайте только собственные доверенные копии.",
+            )
           )
-        )
-          call("import");
-      }),
-      btn("Мастер", () => wizard(0)),
+            call("import");
+        }),
+        btn("Мастер настройки", () => wizard(0)),
+      ),
     ),
   );
 }
@@ -1914,8 +2459,8 @@ async function wizard(i) {
         row(
           x.name,
           x.info?.os ? "OpenSpec" : x.info?.stamp ? "Нет OpenSpec" : "Ожидание",
-          i === 4 && x.info?.stamp && !x.info.os
-            ? btn("Инициализировать", async () => {
+          i === 4 && needsSetup(x)
+            ? btn("Инициализировать OpenSpec", async () => {
                 if (
                   confirm(
                     x.root +
@@ -1985,6 +2530,199 @@ async function wizard(i) {
   );
   pref({ started: true });
 }
+function askCodex(x) {
+  const input = field(
+    "",
+    "Например, добавь поиск по имени и проверь его тестами",
+    true,
+  );
+  input.setAttribute("aria-label", "Команда для Codex");
+  const implement = main("Реализовать", () =>
+    run(x, "Codex · Реализация", input.value),
+  );
+  const launch = btn("Запустить анализ", async () => {
+    const clean = await call("maskPrompt", null, input.value);
+    if (
+      confirm(
+        "Отправить запрос в Codex CLI для проекта «" +
+          x.name +
+          "»? Codex сможет читать файлы. Возможны расходы по тарифу.\n\n" +
+          clean,
+      )
+    )
+      await run(x, "Codex", clean);
+  });
+  const copy = btn("Копировать для чата", async () => {
+    await navigator.clipboard.writeText(
+      await call("maskPrompt", null, input.value),
+    );
+    toast("Скопировано");
+  });
+  input.oninput = () => {
+    implement.disabled = launch.disabled = copy.disabled = !input.value.trim();
+  };
+  input.oninput();
+  modal(
+    "Команда Codex · " + x.name,
+    small(x.root),
+    input,
+    small(
+      "Анализ только читает файлы. «Реализовать» разрешит Codex CLI вносить изменения после вашего подтверждения. Результат появится в «Операциях».",
+    ),
+    row(implement, launch, copy),
+  );
+  input.focus();
+}
+function sidebar(add) {
+  const active = P.filter((x) => !x.archive);
+  const old = A.querySelector(".project-list");
+  const link = (name, key, icon = key) => {
+    const b = btn(
+      name,
+      () => go(null, key),
+      "nav" + (!X && page === key ? " on" : ""),
+    );
+    b.prepend(glyph(icon));
+    return b;
+  };
+  const projectLink = (x) => {
+    const b = btn(x.name, () => go(x), X === x ? "nav on" : "nav");
+    const mark = div(
+      "mark",
+      x.icon || Array.from(x.name)[0]?.toUpperCase() || "◇",
+    );
+    if (x.color) mark.style.color = x.color;
+    b.replaceChildren(mark, el("span", x.name));
+    b.title = x.name + " · " + x.root;
+    const signal = J.some((j) => j.id === x.id && !j.end)
+      ? "●"
+      : x.info?.error
+        ? "!"
+        : x.star
+          ? "★"
+          : "";
+    if (signal) b.append(smallSignal(signal));
+    b.oncontextmenu = (e) => {
+      e.preventDefault();
+      modal(
+        x.name,
+        small(x.root),
+        row(
+          btn("Открыть папку", () => call("folder", x.id)),
+          btn(x.star ? "Открепить" : "Закрепить", async () => {
+            await edit(x, { star: !x.star });
+            D.close();
+          }),
+        ),
+        btn("Группы проекта", () => {
+          const g = field(x.groups || "", "Группы через запятую");
+          modal(
+            x.name,
+            g,
+            main("Сохранить", async () => {
+              await edit(x, { groups: g.value });
+              D.close();
+            }),
+          );
+        }),
+      );
+    };
+    return b;
+  };
+  function smallSignal(signal) {
+    return div("project-signal", signal);
+  }
+  const list = div("project-list");
+  const groups = new Map();
+  for (const x of active.sort((a, b) => Number(!!b.star) - Number(!!a.star))) {
+    const labels = split(x.groups);
+    for (const g of new Set(labels.length ? labels : [""])) {
+      if (!groups.has(g)) groups.set(g, []);
+      groups.get(g).push(x);
+    }
+  }
+  for (const [g, members] of groups) {
+    if (!g) {
+      list.append(...members.map(projectLink));
+      continue;
+    }
+    const d = el(
+      "details",
+      el("summary", g + " · " + members.length),
+      ...members.map(projectLink),
+    );
+    d.open = !(F.folded || []).includes(g) || members.includes(X);
+    d.querySelector("summary").onclick = () =>
+      pref({
+        folded: d.open
+          ? [...new Set([...(F.folded || []), g])]
+          : (F.folded || []).filter((v) => v !== g),
+      });
+    list.append(d);
+  }
+  const previous = old?.scrollTop || 0;
+  const previousId = old?.dataset.selected;
+  list.dataset.selected = X?.id || "";
+  A.replaceChildren(
+    div("logo", div("brand", glyph("код")), "SpecManager"),
+    link(F.expert ? "Главная панель" : "Рабочий стол", "Обзор"),
+    F.expert
+      ? link("Задачи", "Задачи")
+      : link("Все задания", "Задания", "Задачи"),
+    ...(F.expert
+      ? [link("Зависимости", "Зависимости")]
+      : [
+          link("Требует внимания", "Внимание", "История"),
+          link("Системы", "Системы", "Зависимости"),
+        ]),
+    link("История", "История"),
+    small("Мои проекты · " + active.length),
+    list,
+    btn("＋ Подключить", add, "connect"),
+    link("Настройки", "Настройки"),
+  );
+  list.scrollTop = previous;
+  if (previousId !== list.dataset.selected)
+    list.querySelector(".on")?.scrollIntoView({ block: "nearest" });
+  A.querySelector(".on")?.setAttribute("aria-current", "page");
+}
+function projectNavigation(x) {
+  const groups = [
+    ["Работа", ["Обзор", "Задачи", "Изменения", "Codex"]],
+    ["Материалы", ["Спецификации", "Архитектура", "Документация", "Заметки"]],
+    ["Проект", ["Зависимости", "История", "Git", "Архив", "Настройки"]],
+  ];
+  function jump(compact) {
+    const menu = select([], null, (v) => go(x, v));
+    menu.className = compact ? "jump" : "more-sections";
+    menu.setAttribute(
+      "aria-label",
+      compact ? "Раздел проекта" : "Другие разделы проекта",
+    );
+    if (!compact) {
+      const intro = new Option("Ещё разделы", "");
+      intro.disabled = true;
+      menu.add(intro);
+    }
+    for (const [name, items] of groups.slice(compact ? 0 : 1)) {
+      const g = el("optgroup");
+      g.label = name;
+      for (const item of items) g.append(new Option(item, item));
+      menu.append(g);
+    }
+    menu.value = compact || !groups[0][1].includes(page) ? page : "";
+    return menu;
+  }
+  return div(
+    "project-nav",
+    div(
+      "project-tabs",
+      groups[0][1].map((s) => btn(s, () => go(x, s), s === page ? "on" : "")),
+      jump(false),
+    ),
+    jump(true),
+  );
+}
 function render() {
   document.body.className =
     (F.theme === "Светлая" ||
@@ -1995,66 +2733,111 @@ function render() {
   document.body.style.zoom = F.zoom || "100%";
   document.body.style.height = (100 / parseFloat(F.zoom || 100)) * 100 + "vh";
   A.hidden = !!F.hide;
-  A.replaceChildren(
-    div("logo", div("brand", glyph("код")), "SpecManager"),
-    ...[
-      "Обзор",
-      "Задачи",
-      "Зависимости",
-      "История",
-      "Операции",
-      "Настройки",
-    ].map((s) => {
-      const link = btn(
-        s === "Обзор" ? "Главная панель" : s,
-        () => go(null, s),
-        !X && page === s ? "nav on" : "nav",
-      );
-      link.prepend(glyph(s));
-      return link;
-    }),
-    small("Проекты   /   " + P.filter((x) => !x.archive).length),
-    ...P.filter((x) => !x.archive).map((x) => {
-      const link = btn(x.name, () => go(x), X === x ? "nav on" : "nav");
-      const mark = div(
-        "mark",
-        x.icon || Array.from(x.name)[0]?.toUpperCase() || "◇",
-      );
-      if (x.color) mark.style.color = x.color;
-      link.replaceChildren(mark, el("span", x.name));
-      return link;
-    }),
-    btn("＋ Подключить", () => call("add")),
-  );
-  if (!Q.closest(".search-box")) {
-    const search = div("search-box", glyph("поиск"));
-    Q.replaceWith(search);
-    Q.placeholder = "Поиск проектов, задач и файлов";
-    Q.setAttribute("aria-label", Q.placeholder);
-    search.append(Q, el("kbd", "Ctrl K"));
-  }
-  $("#actions").replaceChildren(
-    btn("☰", () => {
+  S.classList.toggle("simple", !F.expert);
+  const search =
+    Q.closest(".search-box") ||
+    div("search-box", glyph("поиск"), Q, el("kbd", "Ctrl K"));
+  Q.placeholder = localFilter()
+    ? "Фильтр · Enter для поиска везде"
+    : "Поиск везде · Enter";
+  Q.type = "search";
+  Q.title = "Ctrl K — поиск по проектам, задачам и документам";
+  Q.setAttribute("aria-label", Q.placeholder);
+  const menu = btn(
+    "☰",
+    () => {
       pref({ hide: !F.hide });
       render();
-    }),
-    btn("↻ Обновить", () => call("refresh", X?.id)),
+    },
+    "menu-toggle",
+  );
+  menu.title = F.hide ? "Показать меню" : "Скрыть меню";
+  menu.setAttribute("aria-label", menu.title);
+  menu.setAttribute("aria-expanded", String(!F.hide));
+  const actions = $("#actions");
+  if (!search.isConnected) $("header").insertBefore(search, actions);
+  $("header").querySelector(".menu-toggle")?.remove();
+  $("header").prepend(menu);
+  actions.replaceChildren(
+    btn("Обновить", () => call("refresh", X?.id)),
     btn("Операции · " + J.filter((j) => !j.end).length, () =>
       go(null, "Операции"),
     ),
-    main("Где мы остановились?", () =>
-      report(
-        X
-          ? [X]
-          : P.filter(
-              (x) =>
-                !F.group ||
-                F.group === "Все группы" ||
-                split(x.groups).includes(F.group),
-            ),
-      ),
+    btn(
+      F.expert ? "Экспертный ▾" : "Простой ▾",
+      () =>
+        modal(
+          "Режим работы",
+          small(
+            "Простой режим показывает повседневные действия. В экспертном доступны Git, доска, редактор и технические инструменты.",
+          ),
+          main(F.expert ? "Простой режим" : "Экспертный режим", async () => {
+            await pref({ expert: !F.expert, started: true });
+            go(
+              X,
+              page === "История" ||
+                (!X && ["Настройки", "Операции"].includes(page))
+                ? page
+                : !X && ["Задачи", "Задания"].includes(page)
+                  ? F.expert
+                    ? "Задачи"
+                    : "Задания"
+                  : "Обзор",
+            );
+          }),
+        ),
+      "mode",
     ),
   );
+  if (!F.expert) {
+    attachSimple = simple({
+      taskForm,
+      sidebar,
+      askCodex,
+      A,
+      S,
+      D,
+      Q,
+      P,
+      F,
+      X,
+      H,
+      J,
+      page,
+      go,
+      call,
+      pref,
+      el,
+      div,
+      small,
+      row,
+      btn,
+      main,
+      label,
+      field,
+      title,
+      pre,
+      modal,
+      toast,
+      items,
+      editor,
+      run,
+      glyph,
+      timeline,
+      options,
+      operations,
+      find,
+      refresh: sync,
+      render,
+      date,
+      detail,
+      match,
+      rules,
+      graph,
+    });
+    return;
+  }
+  sidebar(() => call("add"));
   let x = X,
     a = x ? [x] : P;
   S.dataset.page = page;
@@ -2062,28 +2845,25 @@ function render() {
   S.replaceChildren(
     el("h1", x ? x.name : page === "Обзор" ? "Главная панель" : page),
   );
-  if (x) {
-    const jump = select(tabs, page, (value) => go(x, value));
-    jump.className = "jump";
-    jump.setAttribute("aria-label", "Раздел проекта");
-    S.querySelector("h1").append(jump);
-    S.append(
-      div(
-        "project-tabs",
-        tabs.map((s) => btn(s, () => go(x, s), s === page ? "on" : "")),
+  if (x || page === "Обзор")
+    S.querySelector("h1").append(
+      btn("Где мы остановились?", () =>
+        report(
+          X
+            ? [X]
+            : P.filter(
+                (x) =>
+                  !F.group ||
+                  F.group === "Все группы" ||
+                  split(x.groups).includes(F.group),
+              ),
+        ),
       ),
-      small(x.info?.error || x.root),
     );
-  }
   if (x) {
-    const t = S.querySelector(".project-tabs .on");
-    if (t)
-      t.parentElement.scrollLeft =
-        t.offsetLeft -
-        t.parentElement.offsetLeft -
-        t.parentElement.clientWidth / 2 +
-        t.offsetWidth / 2;
+    S.append(projectNavigation(x), small(x.info?.error || x.root));
   }
+  if (x && page !== "Обзор") setupPanel([x]);
   if (page === "Обзор") {
     if (x)
       S.append(
@@ -2100,28 +2880,8 @@ function render() {
   else if (page === "Зависимости") graph(x);
   else if (page === "История") timeline(a);
   else if (page === "Настройки") x ? settings(x) : options();
-  else if (page === "Операции") {
-    S.append(
-      title("Технический журнал"),
-      !J.length && !H.some((h) => h.log) ? small("Операций пока нет") : "",
-      ...J.map((j) =>
-        box(
-          row(
-            find(j.id)?.name,
-            j.op,
-            j.state,
-            j.start ? date(j.start) : "",
-            j.start
-              ? Math.round(((j.end || Date.now()) - j.start) / 1000) + " с"
-              : "",
-            !j.end ? btn("Отмена", () => call("cancel", null, j.uid)) : null,
-          ),
-          pre(j.log),
-        ),
-      ),
-      ...H.filter((h) => h.log).map(eventRow),
-    );
-  } else if (page === "Изменения") changes(x);
+  else if (page === "Операции") operations();
+  else if (page === "Изменения") changes(x);
   else if (page === "Git") {
     let i = x.info || {};
     S.append(
@@ -2144,15 +2904,25 @@ function render() {
     S.append(
       btn("Шаблоны заданий", () => templates(x, q)),
       label("Контекст задания", q),
-      title("Выберите действие"),
-      div(
-        "grid prompts",
-        prompts.map((s) => {
-          const action = btn(s, () => report([x], s, q.value));
-          action.prepend(glyph("код"));
-          return action;
-        }),
-      ),
+      title("Подготовить запрос для чата"),
+      ...[
+        ["Частые действия", [0, 3, 4, 5, 6, 9]],
+        ["Планирование и архитектура", [1, 2, 7, 8]],
+        ["Качество и документация", [10, 11, 12]],
+        ["Завершение и передача работы", [13, 14, 15]],
+      ].map(([name, indices], i) => {
+        const grid = div(
+          "grid prompts",
+          indices.map((n) => {
+            const action = btn(prompts[n], () =>
+              report([x], prompts[n], q.value),
+            );
+            action.prepend(glyph("код"));
+            return action;
+          }),
+        );
+        return i ? el("details", el("summary", name), grid) : grid;
+      }),
     );
   } else if (page === "Заметки") {
     let e = field(x.notes, "", true);
@@ -2199,17 +2969,44 @@ async function sync() {
   let s = await call("state");
   P = s.projects;
   protectedProfile = s.protected;
+  updates = s.updates;
+  const previous = new Map(J.map((j) => [j.uid, j.state]));
   J = s.jobs;
   H = s.history;
   F = s.prefs;
   X = find(F.id);
   page = F.page || "Обзор";
+  if (!first && page !== "Операции") {
+    for (const j of J) if (previous.get(j.uid) !== j.state) showJob(j);
+  }
   if (first) {
     first = false;
     Q.value = F.q || "";
-    if (!F.started && !location.search) wizard(0);
+    if (!F.expert && !location.search) {
+      X = null;
+      page = "Обзор";
+      Q.value = "";
+      await pref({ started: true, page, id: undefined, q: "" });
+    }
   }
-  if (!S.querySelector("[data-dirty]")) render();
+  if (!S.querySelector("[data-dirty]")) {
+    const expanded = new Set(
+      [...S.querySelectorAll("details[open] > summary")].map(
+        (e) => e.textContent,
+      ),
+    );
+    const offsets = Array.from(S.querySelectorAll(".board,.lane"), (e) => [
+      e.scrollLeft,
+      e.scrollTop,
+    ]);
+    render();
+    for (const summary of S.querySelectorAll("details > summary"))
+      if (expanded.has(summary.textContent)) summary.parentElement.open = true;
+    if (offsets.length)
+      S.querySelectorAll(".board,.lane").forEach((e, i) => {
+        if (offsets[i]) e.scrollTo(...offsets[i]);
+      });
+  }
 }
 S.oninput = (ev) => {
   if (
@@ -2231,24 +3028,44 @@ sync();
 setInterval(() => {
   if (page === "Операции" && J.some((j) => !j.end)) sync();
 }, 1000);
+function localFilter() {
+  return (
+    [
+      "История",
+      "Задачи",
+      "Задания",
+      "Спецификации",
+      "Архитектура",
+      "Документация",
+      "Архив",
+    ].includes(page) ||
+    (page === "Обзор" && (!X || !F.expert))
+  );
+}
 Q.oninput = () => {
-  pref({ q: Q.value });
-  if (
-    !["Настройки", "Заметки", "Codex", "Зависимости", "Изменения"].includes(
-      page,
-    )
-  )
+  if (localFilter()) {
+    pref({ q: Q.value });
     render();
+  }
+};
+Q.onkeydown = (e) => {
+  if (e.key === "Enter") {
+    e.preventDefault();
+    quickSearch(Q.value);
+  }
 };
 window.ondragover = (e) => e.preventDefault();
 window.ondrop = (e) => {
   e.preventDefault();
-  if (e.dataTransfer.files.length) api.drop([...e.dataTransfer.files]);
+  if (e.dataTransfer.files.length)
+    F.expert
+      ? api.drop([...e.dataTransfer.files])
+      : attachSimple("add", [...e.dataTransfer.files]);
 };
 window.onkeydown = (e) => {
   if (e.ctrlKey && e.code === "KeyK") {
     e.preventDefault();
-    Q.focus();
+    if (!D.open) quickSearch(Q.value);
   }
   if (
     e.ctrlKey &&
@@ -2259,36 +3076,53 @@ window.onkeydown = (e) => {
     e.preventDefault();
     D.querySelector(".primary")?.click();
   }
-  if (e.ctrlKey && e.shiftKey && e.code === "KeyP") {
-    let q = field("", "Найти действие, проект, задачу или документ"),
-      out = div("");
-    let entries = [
-      ...tabs
-        .filter(
-          (t) =>
-            X ||
-            ["Обзор", "История", "Задачи", "Зависимости", "Настройки"].includes(
-              t,
-            ),
-        )
-        .map((t) => [t, () => go(X, t)]),
-      ["Подключить проект", () => call("add")],
-      ["Где мы остановились?", () => report(X ? [X] : P)],
-      ...P.flatMap((x) => [
-        [x.name, () => go(x)],
-        ...items(x).map((t) => [x.name + " · " + t.name, () => detail(t)]),
-        ...docs(x).map((d) => [x.name + " · " + d, () => editor(x, d)]),
-      ]),
-    ];
-    q.oninput = () =>
-      out.replaceChildren(
-        ...entries
-          .filter(([n]) => n.toLowerCase().includes(q.value.toLowerCase()))
-          .slice(0, 50)
-          .map(([n, fn]) => row(btn(n, fn))),
-      );
-    q.oninput();
-    modal("Быстрый переход", q, out);
-    q.focus();
+  if (!D.open && e.ctrlKey && e.shiftKey && e.code === "KeyP") {
+    e.preventDefault();
+    quickSearch("");
   }
 };
+function quickSearch(initial) {
+  let q = field(initial, "Найти действие, проект, задачу или документ"),
+    out = div("");
+  let entries = [
+    ...(F.expert
+      ? tabs
+      : X
+        ? ["Обзор", "О проекте", "Рекомендации", "История"]
+        : ["Обзор", "Задания", "История", "Настройки"]
+    )
+      .filter(
+        (t) =>
+          !F.expert ||
+          X ||
+          ["Обзор", "История", "Задачи", "Зависимости", "Настройки"].includes(
+            t,
+          ),
+      )
+      .map((t) => [t, () => go(X, t)]),
+    ["Подключить проект", () => (F.expert ? call("add") : attachSimple("add"))],
+    ["Где мы остановились?", () => report(X ? [X] : P)],
+    ...P.flatMap((x) => [
+      [x.name, () => go(x)],
+      ...items(x).map((t) => [x.name + " · " + t.name, () => detail(t)]),
+      ...docs(x).map((d) => [x.name + " · " + d, () => editor(x, d)]),
+    ]),
+  ];
+  q.oninput = () => {
+    out.replaceChildren(
+      ...entries
+        .filter(([n]) => n.toLowerCase().includes(q.value.toLowerCase()))
+        .slice(0, 50)
+        .map(([n, fn]) => row(btn(n, fn))),
+    );
+    if (!out.childElementCount)
+      out.append(small("Ничего не найдено. Попробуйте другое название."));
+  };
+  q.onkeydown = (e) => {
+    if (e.key === "Enter") out.querySelector("button")?.click();
+  };
+  q.oninput();
+  modal("Поиск по всем проектам", q, out);
+  q.focus();
+  q.select();
+}
